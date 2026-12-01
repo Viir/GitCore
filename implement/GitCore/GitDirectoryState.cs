@@ -75,7 +75,11 @@ public sealed class GitDirectoryState : IGitRepositoryStateSource
 
             var shared = IsSharedReference(current);
             var directory = shared ? CommonGitDirectory : WorktreeGitDirectory;
-            var content = directory.ReadText(current)?.Trim();
+
+            if (current.Contains('\\'))
+                throw new ArgumentException("Git reference names cannot contain a backslash.", nameof(reference));
+
+            var content = directory.ReadText(GitStoragePath.Parse(current))?.Trim();
 
             if (content is null)
                 return shared ? ResolvePackedReference(current) : null;
@@ -99,11 +103,11 @@ public sealed class GitDirectoryState : IGitRepositoryStateSource
     {
         var ids = new HashSet<string>(StringComparer.Ordinal);
 
-        foreach (var line in CommonGitDirectory.ReadLines("shallow"))
+        foreach (var line in CommonGitDirectory.ReadLines(GitStoragePath.Shallow))
         {
             if (!GitObjects.TryNormalizeObjectId(line, out var id))
             {
-                var path = CommonGitDirectory.DisplayPath("shallow");
+                var path = CommonGitDirectory.DisplayPath(GitStoragePath.Shallow);
 
                 throw new GitRepositoryException(
                     $"Invalid commit identifier in shallow file {path}.",
@@ -124,7 +128,7 @@ public sealed class GitDirectoryState : IGitRepositoryStateSource
 
     private string? ResolvePackedReference(string reference)
     {
-        foreach (var line in CommonGitDirectory.ReadLines("packed-refs"))
+        foreach (var line in CommonGitDirectory.ReadLines(GitStoragePath.PackedRefs))
         {
             if (line.Length is 0 || line[0] is '#' or '^')
                 continue;
@@ -143,7 +147,11 @@ public sealed class GitDirectoryState : IGitRepositoryStateSource
         var remotes = new HashSet<string>(StringComparer.Ordinal);
         var filters = new HashSet<string>(StringComparer.Ordinal);
 
-        foreach (var lines in new[] { CommonGitDirectory.ReadLines("config"), WorktreeGitDirectory.ReadLines("config.worktree") })
+        foreach (var lines in new[]
+        {
+            CommonGitDirectory.ReadLines(GitStoragePath.Config),
+            WorktreeGitDirectory.ReadLines(GitStoragePath.WorktreeConfig)
+        })
         {
             string? section = null;
 

@@ -148,7 +148,7 @@ public sealed partial class LocalGitRepository
 
         try
         {
-            using var input = loose.Directory.OpenRead(loose.Name);
+            using var input = loose.OpenRead();
 
             if (input is null)
                 return (null, id);

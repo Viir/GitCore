@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 
 namespace GitCore;
 
@@ -10,9 +9,8 @@ namespace GitCore;
 /// <param name="IsDirectory">Whether the child is a directory or a virtual prefix.</param>
 public sealed record GitPathStorageEntry(string Name, bool IsDirectory);
 
-/// <summary>Read-only storage addressed by ordinal, slash-separated relative paths.</summary>
+/// <summary>Read-only storage addressed by relative path components.</summary>
 /// <remarks>
-/// Paths contain no empty, dot, or dot-dot components. The empty path denotes the root for directory listing.
 /// Implementations must support concurrent calls and propagate errors other than missing entries.
 /// </remarks>
 public interface IGitPathStorage
@@ -22,10 +20,10 @@ public interface IGitPathStorage
     /// Streams for Git pack files must expose their length without reading the whole file and support
     /// either seeking or <see cref="IGitRandomAccessRead"/>.
     /// </summary>
-    Stream? OpenRead(string path);
+    Stream? OpenRead(GitStoragePath path);
 
     /// <summary>Enumerates immediate children by name; returns no entries for a missing directory.</summary>
-    IEnumerable<GitPathStorageEntry> EnumerateEntries(string directoryPath);
+    IEnumerable<GitPathStorageEntry> EnumerateEntries(GitStoragePath directoryPath);
 }
 
 /// <summary>Optional capability for pack streams backed by native positional or remote range reads.</summary>
@@ -41,11 +39,16 @@ public interface IGitRandomAccessRead
 /// <summary>Identifies a directory in a path store independently of any host filesystem path.</summary>
 public sealed class GitDirectoryLocation
 {
+    /// <summary>Addresses the supplied store's root.</summary>
+    public GitDirectoryLocation(IGitPathStorage storage) : this(storage, GitStoragePath.Root)
+    {
+    }
+
     /// <summary>Addresses a directory relative to the supplied store's root.</summary>
-    public GitDirectoryLocation(IGitPathStorage storage, string path = "")
+    public GitDirectoryLocation(IGitPathStorage storage, GitStoragePath path)
     {
         ArgumentNullException.ThrowIfNull(storage);
-        ValidatePath(path, allowRoot: true);
+        ArgumentNullException.ThrowIfNull(path);
         Storage = storage;
         Path = path;
     }
@@ -53,17 +56,16 @@ public sealed class GitDirectoryLocation
     /// <summary>Gets the path store containing this directory.</summary>
     public IGitPathStorage Storage { get; }
 
-    /// <summary>Gets the relative path, or an empty string for the store root.</summary>
-    public string Path { get; }
+    /// <summary>Gets the path relative to the store root.</summary>
+    public GitStoragePath Path { get; }
 
-    internal GitDirectoryLocation Child(string path) => new(Storage, Combine(path));
+    internal GitDirectoryLocation Child(GitStoragePath path) => new(Storage, Path.Append(path));
 
-    internal Stream? OpenRead(string path) => Storage.OpenRead(Combine(path));
+    internal Stream? OpenRead(GitStoragePath path) => Storage.OpenRead(Path.Append(path));
 
-    internal IEnumerable<GitPathStorageEntry> EnumerateEntries(string path = "") =>
-        Storage.EnumerateEntries(Combine(path));
+    internal IEnumerable<GitPathStorageEntry> EnumerateEntries() => Storage.EnumerateEntries(Path);
 
-    internal string? ReadText(string path)
+    internal string? ReadText(GitStoragePath path)
     {
         using var stream = OpenRead(path);
 
@@ -74,7 +76,7 @@ public sealed class GitDirectoryLocation
         return reader.ReadToEnd();
     }
 
-    internal IEnumerable<string> ReadLines(string path)
+    internal IEnumerable<string> ReadLines(GitStoragePath path)
     {
         using var stream = OpenRead(path);
 
@@ -87,35 +89,16 @@ public sealed class GitDirectoryLocation
             yield return line;
     }
 
-    internal string DisplayPath(string path = "") =>
-        Storage is PhysicalGitPathStorage physical ? physical.GetNativePath(Combine(path)) : Combine(path);
-
-    private string Combine(string path)
+    internal string DisplayPath(GitStoragePath? path = null)
     {
-        ValidatePath(path, allowRoot: true);
+        var fullPath = path is null ? Path : Path.Append(path);
 
-        return (Path.Length, path.Length) switch
-        {
-            (0, _) => path,
-            (_, 0) => Path,
-
-            _ =>
-            Path + "/" + path
-        };
-    }
-
-    internal static void ValidatePath(string path, bool allowRoot)
-    {
-        ArgumentNullException.ThrowIfNull(path);
-
-        if (allowRoot && path.Length == 0)
-            return;
-
-        if (path.AsSpan().IndexOfAny('\\', '\0') >= 0 ||
-            path.Split('/').Any(part => part is "" or "." or ".."))
-        {
-            throw new ArgumentException($"Expected a slash-separated relative path, got '{path}'.", nameof(path));
-        }
+        return
+            Storage is PhysicalGitPathStorage physical
+            ?
+            physical.GetNativePath(fullPath)
+            :
+            fullPath.ToSlashSeparatedKey();
     }
 }
 
@@ -133,9 +116,12 @@ public sealed class PhysicalGitPathStorage : IGitPathStorage
     public string RootDirectory { get; }
 
     /// <inheritdoc/>
-    public Stream? OpenRead(string path)
+    public Stream? OpenRead(GitStoragePath path)
     {
-        GitDirectoryLocation.ValidatePath(path, allowRoot: false);
+        ArgumentNullException.ThrowIfNull(path);
+
+        if (path.IsRoot)
+            throw new ArgumentException("The store root is not a file.", nameof(path));
 
         try
         {
@@ -152,7 +138,7 @@ public sealed class PhysicalGitPathStorage : IGitPathStorage
     }
 
     /// <inheritdoc/>
-    public IEnumerable<GitPathStorageEntry> EnumerateEntries(string directoryPath)
+    public IEnumerable<GitPathStorageEntry> EnumerateEntries(GitStoragePath directoryPath)
     {
         var path = GetNativePath(directoryPath);
         using var entries = OpenDirectory(path);
@@ -179,14 +165,24 @@ public sealed class PhysicalGitPathStorage : IGitPathStorage
         }
     }
 
-    internal string GetNativePath(string relativePath)
+    internal string GetNativePath(GitStoragePath relativePath)
     {
-        GitDirectoryLocation.ValidatePath(relativePath, allowRoot: true);
+        ArgumentNullException.ThrowIfNull(relativePath);
+        var nativePath = RootDirectory;
 
-        if (OperatingSystem.IsWindows() && relativePath.Contains(':'))
-            throw new ArgumentException("Native Windows paths must not contain a colon.", nameof(relativePath));
+        foreach (var component in relativePath.Components)
+        {
+            if (OperatingSystem.IsWindows() && component.AsSpan().IndexOfAny('\\', ':') >= 0)
+            {
+                throw new ArgumentException(
+                    "A Windows path component cannot contain a backslash or colon.",
+                    nameof(relativePath));
+            }
 
-        return Path.Combine(RootDirectory, relativePath.Replace('/', Path.DirectorySeparatorChar));
+            nativePath = Path.Combine(nativePath, component);
+        }
+
+        return nativePath;
     }
 
     private static bool MoveNext(IEnumerator<FileSystemInfo> entries)
@@ -213,53 +209,65 @@ public sealed class PhysicalGitPathStorage : IGitPathStorage
 /// <summary>Adapts a dictionary of virtual file paths to a read-only Git path store.</summary>
 public sealed class MemoryGitPathStorage : IGitPathStorage
 {
-    private readonly Dictionary<string, byte[]> _files;
+    private readonly Dictionary<GitStoragePath, byte[]> _files = [];
 
-    /// <summary>Snapshots the path mapping. Callers must not mutate supplied byte arrays.</summary>
+    /// <summary>Snapshots the mapping from slash-separated keys. Callers must not mutate supplied byte arrays.</summary>
     public MemoryGitPathStorage(IEnumerable<KeyValuePair<string, byte[]>> files)
     {
         ArgumentNullException.ThrowIfNull(files);
-        _files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+
+        foreach (var (key, data) in files)
+            AddFile(GitStoragePath.Parse(key), data);
+    }
+
+    /// <summary>Snapshots the mapping from component paths. Callers must not mutate supplied byte arrays.</summary>
+    public MemoryGitPathStorage(IEnumerable<KeyValuePair<GitStoragePath, byte[]>> files)
+    {
+        ArgumentNullException.ThrowIfNull(files);
 
         foreach (var (path, data) in files)
-        {
-            GitDirectoryLocation.ValidatePath(path, allowRoot: false);
-            ArgumentNullException.ThrowIfNull(data);
-            _files.Add(path, data);
-        }
+            AddFile(path, data);
     }
 
     /// <inheritdoc/>
-    public Stream? OpenRead(string path)
+    public Stream? OpenRead(GitStoragePath path)
     {
-        GitDirectoryLocation.ValidatePath(path, allowRoot: false);
+        ValidateFilePath(path);
         return _files.TryGetValue(path, out var data) ? new MemoryStream(data, writable: false) : null;
     }
 
     /// <inheritdoc/>
-    public IEnumerable<GitPathStorageEntry> EnumerateEntries(string directoryPath)
+    public IEnumerable<GitPathStorageEntry> EnumerateEntries(GitStoragePath directoryPath)
     {
-        GitDirectoryLocation.ValidatePath(directoryPath, allowRoot: true);
-        var prefix = directoryPath.Length == 0 ? "" : directoryPath + "/";
+        ArgumentNullException.ThrowIfNull(directoryPath);
+        var depth = directoryPath.Components.Length;
         var seen = new HashSet<GitPathStorageEntry>();
 
         foreach (var path in _files.Keys)
         {
-            if (!path.StartsWith(prefix, StringComparison.Ordinal))
+            if (!directoryPath.IsAncestorOf(path))
                 continue;
 
-            var child = path[prefix.Length..];
-            var separator = child.IndexOf('/');
-
             var entry =
-                separator < 0
-                ?
-                new GitPathStorageEntry(child, IsDirectory: false)
-                :
-                new GitPathStorageEntry(child[..separator], IsDirectory: true);
+                new GitPathStorageEntry(path.Components[depth], IsDirectory: path.Components.Length > depth + 1);
 
             if (seen.Add(entry))
                 yield return entry;
         }
+    }
+
+    private void AddFile(GitStoragePath path, byte[] data)
+    {
+        ValidateFilePath(path);
+        ArgumentNullException.ThrowIfNull(data);
+        _files.Add(path, data);
+    }
+
+    private static void ValidateFilePath(GitStoragePath path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+
+        if (path.IsRoot)
+            throw new ArgumentException("The store root is not a file.", nameof(path));
     }
 }

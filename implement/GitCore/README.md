@@ -143,8 +143,9 @@ be reused across worktrees.
 
 ```csharp
 var storage = new GitCore.MemoryGitPathStorage(filesByRelativePath);
-var common = new GitCore.GitDirectoryLocation(storage, "repo.git");
-var worktree = new GitCore.GitDirectoryLocation(storage, "repo.git/worktrees/topic");
+var repoPath = GitCore.GitStoragePath.FromComponents("repo.git");
+var common = new GitCore.GitDirectoryLocation(storage, repoPath);
+var worktree = new GitCore.GitDirectoryLocation(storage, repoPath.Append("worktrees").Append("topic"));
 var state = new GitCore.GitDirectoryState(worktree, common);
 
 using var repository = GitCore.LocalGitRepository.OpenFromStorage(state);
@@ -152,8 +153,12 @@ var reader = new GitCore.GitObjectReader(repository);
 var head = state.ResolveReference("HEAD");
 ```
 
-`IGitPathStorage` is read-only and uses slash-separated paths relative to an
-explicit root. A blob-store adapter can list immediate children by prefix and
+`IGitPathStorage` is read-only and takes `GitStoragePath`, an immutable sequence
+of relative components with ordinal, case-sensitive equality and ordering.
+Use `GitStoragePath.Root` for the store root. `Parse` and `ToSlashSeparatedKey`
+are for serialized keys; native separators are handled by the filesystem adapter.
+Git tree names are separate and use raw bytes, including names that cannot be
+decoded as UTF-8. A blob-store adapter can list immediate children by prefix and
 provide a seekable or range-backed pack stream (`IGitRandomAccessRead`) without
 downloading the whole pack. Virtual layouts take explicit worktree, common, and
 alternate object directory locations; native `Open` still discovers these from

@@ -17,7 +17,7 @@ public sealed class GitIgnoreFile
     /// </summary>
     public sealed class Rule
     {
-        private readonly Token[] tokens;
+        private readonly Token[] _tokens;
 
         /// <summary>The one-based line number in the source file.</summary>
         public int SourceLineNumber { get; }
@@ -58,7 +58,7 @@ public sealed class GitIgnoreFile
             IsDirectoryOnly = isDirectoryOnly;
             HasLeadingSlash = hasLeadingSlash;
             IsRootAnchored = hasLeadingSlash || pattern.Contains('/');
-            tokens = Compile(Encoding.UTF8.GetBytes(pattern));
+            _tokens = Compile(Encoding.UTF8.GetBytes(pattern));
         }
 
         internal bool Matches(ReadOnlySpan<byte> path, bool isDirectory, bool ignoreCase)
@@ -69,7 +69,7 @@ public sealed class GitIgnoreFile
             if (MatchesBasename)
                 path = path[(path.LastIndexOf((byte)'/') + 1)..];
 
-            return Match(tokens, path, ignoreCase);
+            return Match(_tokens, path, ignoreCase);
         }
     }
 

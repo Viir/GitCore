@@ -153,7 +153,8 @@ public static partial class GitObjects
     }
 
     /// <summary>
-    /// Parses a Git tree object from its raw byte data.
+    /// Parses a Git tree object using UTF-8 display names. Use <see cref="ParseTreeWithRawNames"/>
+    /// to distinguish and preserve names that are not valid UTF-8.
     /// </summary>
     public static TreeObject ParseTree(ReadOnlyMemory<byte> data)
     {

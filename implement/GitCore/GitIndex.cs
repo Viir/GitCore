@@ -36,23 +36,23 @@ public enum GitIndexChecksumPolicy
 /// </summary>
 public sealed class GitIndex
 {
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly UTF8Encoding s_strictUtf8 = new(false, true);
 
-    private readonly HashSet<string> paths;
+    private readonly HashSet<string> _paths;
 
-    private readonly HashSet<string> pathsIgnoringCase;
+    private readonly HashSet<string> _pathsIgnoringCase;
 
-    private readonly string[] sparseDirectoryPaths;
+    private readonly string[] _sparseDirectoryPaths;
 
     private GitIndex(List<GitIndexEntry> entries)
     {
         Entries = entries.AsReadOnly();
-        paths = new HashSet<string>(entries.Select(entry => entry.Path), StringComparer.Ordinal);
+        _paths = new HashSet<string>(entries.Select(entry => entry.Path), StringComparer.Ordinal);
 
-        pathsIgnoringCase =
+        _pathsIgnoringCase =
             new HashSet<string>(entries.Select(entry => entry.Path), GitPathComparison.IgnoreCaseComparer);
 
-        sparseDirectoryPaths = [.. entries.Where(entry => entry.IsSparseDirectory).Select(entry => entry.Path)];
+        _sparseDirectoryPaths = [.. entries.Where(entry => entry.IsSparseDirectory).Select(entry => entry.Path)];
     }
 
     /// <summary>
@@ -131,10 +131,10 @@ public sealed class GitIndex
     {
         ArgumentNullException.ThrowIfNull(relativePath);
 
-        if ((ignoreCase ? pathsIgnoringCase : paths).Contains(relativePath))
+        if ((ignoreCase ? _pathsIgnoringCase : _paths).Contains(relativePath))
             return true;
 
-        foreach (var sparseDirectoryPath in sparseDirectoryPaths)
+        foreach (var sparseDirectoryPath in _sparseDirectoryPaths)
         {
             if (GitPathComparison.StartsWith(relativePath, sparseDirectoryPath, ignoreCase))
             {
@@ -225,13 +225,13 @@ public sealed class GitIndex
                 extendedFlags = BinaryPrimitives.ReadUInt16BigEndian(span.Slice(offset, 2));
                 offset += 2;
 
-                if ((extendedFlags & ~0x6000) != 0)
+                if ((extendedFlags & ~0x6000) is not 0)
                     throw new InvalidDataException("Git index entry contains reserved extended flags.");
             }
 
             var prefixLength = 0;
 
-            if (version == 4)
+            if (version is 4)
             {
                 var removeLength = ReadPathVarint(span, ref offset, checksumOffset);
 
@@ -244,7 +244,7 @@ public sealed class GitIndex
                 prefixLength = previousPath.Length - removeLength;
             }
 
-            var suffixLength = span.Slice(offset, checksumOffset - offset).IndexOf((byte)0);
+            var suffixLength = span[offset..checksumOffset].IndexOf((byte)0);
 
             if (suffixLength < 0)
                 throw new InvalidDataException("Git index path is not terminated.");
@@ -261,7 +261,7 @@ public sealed class GitIndex
 
             try
             {
-                path = StrictUtf8.GetString(pathBytes);
+                path = s_strictUtf8.GetString(pathBytes);
             }
             catch (DecoderFallbackException exception)
             {
@@ -527,8 +527,8 @@ public sealed class GitIndex
 
             if (entry.IsSparseDirectory)
             {
-                if (!allowSparse || !entry.SkipWorktree || entry.Stage != 0 ||
-                    !path.EndsWith("/", StringComparison.Ordinal))
+                if (!allowSparse || !entry.SkipWorktree || entry.Stage is not 0 ||
+                    !path.EndsWith('/'))
                 {
                     throw new InvalidDataException(
                         "Git sparse-directory entry is invalid or lacks the sparse-index extension.");
@@ -541,7 +541,7 @@ public sealed class GitIndex
                 throw new InvalidDataException($"Git index entry '{path}' has an invalid mode.");
             }
 
-            if (path.Length == 0 || path.Split('/').Any(component => component.Length == 0 || component is "." or ".."))
+            if (path.Length is 0 || path.Split('/').Any(component => component.Length is 0 || component is "." or ".."))
                 throw new InvalidDataException("Git index path must be a nonempty repository-relative path.");
 
             if (index > 0 && CompareEntries(entries[index - 1], entry) >= 0)
@@ -551,7 +551,9 @@ public sealed class GitIndex
 
     private static int CompareEntries(GitIndexEntry left, GitIndexEntry right)
     {
-        var pathComparison = StrictUtf8.GetBytes(left.Path).AsSpan().SequenceCompareTo(StrictUtf8.GetBytes(right.Path));
+        var pathComparison =
+            s_strictUtf8.GetBytes(left.Path).AsSpan().SequenceCompareTo(s_strictUtf8.GetBytes(right.Path));
+
         return pathComparison != 0 ? pathComparison : left.Stage.CompareTo(right.Stage);
     }
 

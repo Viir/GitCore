@@ -236,7 +236,13 @@ public class LocalGitRepositoryTests
         using var temporary = new TemporaryRepository();
         var missingBlobId = new string('a', 40);
         var missingGitLinkId = new string('b', 40);
-        var subtree = EncodeTree(("100644", "a", missingBlobId), ("100644", "b", missingBlobId));
+
+        var subtree =
+            EncodeTree(
+                ("100644", "a", missingBlobId),
+                ("100644", "b", missingBlobId),
+                ("100644", @"with\backslash", missingBlobId));
+
         subtree[7] = 0xfe; // Two distinct names that decode to the same replacement character.
         subtree[36] = 0xff;
         var subtreeId = ComputeObjectId(PackFile.ObjectType.Tree, subtree);
@@ -283,6 +289,14 @@ public class LocalGitRepositoryTests
         found.Status.Should().Be(GitTreePathStatus.Found);
         found.LastEntry!.NameBytes.Should().Equal((byte)0xff);
         found.LastEntry.ObjectId.Should().Be(missingBlobId);
+
+        var other = await reopened.LookupTreeEntryAsync(subtreeId, [new byte[] { 0xfe }]);
+        other.LastEntry!.Name.Should().Be(found.LastEntry.Name);
+        other.LastEntry.NameBytes.Should().Equal((byte)0xfe);
+
+        var backslash = await reopened.LookupTreeEntryAsync(subtreeId, [@"with\backslash"u8.ToArray()]);
+        backslash.Status.Should().Be(GitTreePathStatus.Found);
+        backslash.LastEntry!.Name.Should().Be(@"with\backslash");
         (await reopened.LookupObjectInfoAsync(missingBlobId)).Status.Should().Be(GitObjectLookupStatus.Missing);
     }
 
@@ -390,9 +404,13 @@ public class LocalGitRepositoryTests
                         Encoding.ASCII.GetBytes($"blob {looseBlob.Size}\0").Concat(looseBlob.Data.ToArray()).ToArray())
                 });
 
-        var common = new GitDirectoryLocation(files, "shared");
-        var state = new GitDirectoryState(new GitDirectoryLocation(files, "wt-a"), common);
-        var secondState = new GitDirectoryState(new GitDirectoryLocation(files, "wt-b"), common);
+        var common = new GitDirectoryLocation(files, GitStoragePath.FromComponents("shared"));
+
+        var state =
+            new GitDirectoryState(new GitDirectoryLocation(files, GitStoragePath.FromComponents("wt-a")), common);
+
+        var secondState =
+            new GitDirectoryState(new GitDirectoryLocation(files, GitStoragePath.FromComponents("wt-b")), common);
 
         state.ResolveReference("HEAD").Should().Be(CommitId);
         secondState.ResolveReference("HEAD").Should().Be(looseBlob.SHA1base16);
@@ -405,7 +423,10 @@ public class LocalGitRepositoryTests
         using var repository =
             LocalGitRepository.OpenFromStorage(
                 state,
-                [new GitDirectoryLocation(files, "shared/objects"), new GitDirectoryLocation(alternate)]);
+                [
+                new GitDirectoryLocation(files, GitStoragePath.FromComponents("shared", "objects")),
+                new GitDirectoryLocation(alternate)
+                ]);
 
         var reader = new GitObjectReader(repository);
         var commit = await reader.ReadCommitAsync(repository.ResolveHead()!);
@@ -1148,11 +1169,15 @@ public class LocalGitRepositoryTests
     {
         private readonly MemoryGitPathStorage _memory = new(files);
 
-        public IEnumerable<GitPathStorageEntry> EnumerateEntries(string directoryPath) =>
+        public IEnumerable<GitPathStorageEntry> EnumerateEntries(GitStoragePath directoryPath) =>
             _memory.EnumerateEntries(directoryPath);
 
-        public Stream? OpenRead(string path) =>
-            path == packPath ? new RangeStream(files[path]) : _memory.OpenRead(path);
+        private readonly GitStoragePath _packPath = GitStoragePath.Parse(packPath);
+
+        private readonly byte[] _pack = files[packPath];
+
+        public Stream? OpenRead(GitStoragePath path) =>
+            path == _packPath ? new RangeStream(_pack) : _memory.OpenRead(path);
 
         private sealed class RangeStream(byte[] data) : MemoryStream, IGitRandomAccessRead
         {

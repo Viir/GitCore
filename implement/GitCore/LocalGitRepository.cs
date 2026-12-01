@@ -165,7 +165,7 @@ public sealed partial class LocalGitRepository :
         ArgumentNullException.ThrowIfNull(state);
         options ??= new LocalRepositoryOptions();
         ValidateOptions(options);
-        var directories = objectDirectories?.ToArray() ?? [state.CommonGitDirectory.Child("objects")];
+        var directories = objectDirectories?.ToArray() ?? [state.CommonGitDirectory.Child(GitStoragePath.Objects)];
 
         foreach (var directory in directories)
             ArgumentNullException.ThrowIfNull(directory);
@@ -685,7 +685,9 @@ public sealed partial class LocalGitRepository :
             if (!directory.IsDirectory || directoryName.Length is not 2 || !directoryName.All(IsLowerHex))
                 continue;
 
-            foreach (var file in objectDirectory.EnumerateEntries(directoryName))
+            var looseDirectory = objectDirectory.Child(GitStoragePath.FromComponents(directoryName));
+
+            foreach (var file in looseDirectory.EnumerateEntries())
             {
                 var fileName = file.Name;
 
@@ -694,21 +696,22 @@ public sealed partial class LocalGitRepository :
 
                 _locations.TryAdd(
                     directoryName + fileName,
-                    new LooseObjectLocation(objectDirectory, directoryName + "/" + fileName));
+                    new LooseObjectLocation(looseDirectory, fileName));
             }
         }
     }
 
     private void IndexPacks(GitDirectoryLocation objectDirectory)
     {
-        var packDirectory = objectDirectory.Child("pack");
+        var packDirectory = objectDirectory.Child(GitStoragePath.Pack);
 
         foreach (var indexName in packDirectory.EnumerateEntries()
             .Where(entry => !entry.IsDirectory && entry.Name.EndsWith(".idx", StringComparison.Ordinal))
             .Select(entry => entry.Name).Order(StringComparer.Ordinal))
         {
-            var packName = indexName[..^4] + ".pack";
-            var indexPath = packDirectory.DisplayPath(indexName);
+            var index = GitStoragePath.FromComponents(indexName);
+            var packName = GitStoragePath.FromComponents(indexName[..^4] + ".pack");
+            var indexPath = packDirectory.DisplayPath(index);
             var packPath = packDirectory.DisplayPath(packName);
 
             IReadOnlyList<PackIndex.IndexEntry> entries;
@@ -717,7 +720,7 @@ public sealed partial class LocalGitRepository :
             try
             {
                 using var indexStream =
-                    packDirectory.OpenRead(indexName)
+                    packDirectory.OpenRead(index)
                     ?? throw new FileNotFoundException($"Pack index {indexPath} disappeared.", indexPath);
 
                 using var buffer = new MemoryStream();
@@ -769,7 +772,7 @@ public sealed partial class LocalGitRepository :
 
     private PackInfo OpenPack(
         GitDirectoryLocation packDirectory,
-        string packName,
+        GitStoragePath packName,
         string indexPath,
         IReadOnlyList<PackIndex.IndexEntry> entries,
         ReadOnlyMemory<byte> expectedPackChecksum)
@@ -993,7 +996,7 @@ public sealed partial class LocalGitRepository :
     {
         try
         {
-            using var input = location.Directory.OpenRead(location.Name);
+            using var input = location.OpenRead();
 
             if (input is null)
                 return null;
@@ -2209,7 +2212,9 @@ public sealed partial class LocalGitRepository :
 
     private sealed record LooseObjectLocation(GitDirectoryLocation Directory, string Name) : ObjectLocation
     {
-        public string Path => Directory.DisplayPath(Name);
+        public string Path => Directory.DisplayPath(GitStoragePath.FromComponents(Name));
+
+        public Stream? OpenRead() => Directory.OpenRead(GitStoragePath.FromComponents(Name));
     }
 
     private sealed record PackedObjectLocation(
