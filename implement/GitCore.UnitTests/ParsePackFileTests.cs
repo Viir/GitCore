@@ -1,11 +1,42 @@
 using AwesomeAssertions;
 using System;
+using System.Globalization;
+using System.Linq;
 using Xunit;
 
 namespace GitCore.UnitTests;
 
 public class ParsePackFileTests
 {
+    [Fact]
+    public void Pack_object_ids_and_index_bytes_match_git_under_Turkish_culture()
+    {
+        var files = TestData.LoadTestDataFiles_2025_10_27();
+        const string PackName = "pack-f0af0a07967292ae02df043ff4169bee06f6c143";
+        var pack = files[["objects", "pack", PackName + ".pack"]];
+        var index = files[["objects", "pack", PackName + ".idx"]];
+        var entries = PackIndex.ParsePackIndexV2(index);
+        var expectedIds = entries.Select(entry => entry.SHA1base16).ToArray();
+        var originalCulture = CultureInfo.CurrentCulture;
+
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
+
+            PackFile.ParseAllObjectsDirectly(pack)
+                .Select(obj => obj.SHA1base16).Should().BeEquivalentTo(expectedIds);
+
+            PackFile.ParseAllObjects(pack, entries)
+                .Select(obj => obj.SHA1base16).Should().BeEquivalentTo(expectedIds);
+
+            PackIndex.GeneratePackIndexV2(pack).IndexData.Span.SequenceEqual(index.Span).Should().BeTrue();
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+    }
+
     [Fact]
     public void Parse_pack_index_v2_with_multiple_large_offsets()
     {

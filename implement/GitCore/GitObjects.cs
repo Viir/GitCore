@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -46,7 +47,7 @@ public static partial class GitObjects
         IReadOnlyList<TreeEntry> Entries);
 
     /// <summary>
-    /// Parses a Git commit object from its raw byte data.
+    /// Parses a Git commit object from its raw byte data using exact header names.
     /// </summary>
     public static CommitObject ParseCommit(ReadOnlyMemory<byte> data)
     {
@@ -70,19 +71,19 @@ public static partial class GitObjects
             {
                 inMessage = true;
             }
-            else if (line.StartsWith("tree "))
+            else if (line.StartsWith("tree ", StringComparison.Ordinal))
             {
                 treeHash = line[5..];
             }
-            else if (line.StartsWith("parent "))
+            else if (line.StartsWith("parent ", StringComparison.Ordinal))
             {
                 parentHashes.Add(line[7..]);
             }
-            else if (line.StartsWith("author "))
+            else if (line.StartsWith("author ", StringComparison.Ordinal))
             {
                 authorLine = line[7..];
             }
-            else if (line.StartsWith("committer "))
+            else if (line.StartsWith("committer ", StringComparison.Ordinal))
             {
                 committerLine = line[10..];
             }
@@ -219,6 +220,29 @@ public static partial class GitObjects
         return data;
     }
 
+    internal static string ComputeObjectId(PackFile.ObjectType type, ReadOnlySpan<byte> data)
+    {
+        var typeName =
+            type switch
+            {
+                PackFile.ObjectType.Commit => "commit",
+                PackFile.ObjectType.Tree => "tree",
+                PackFile.ObjectType.Blob => "blob",
+                PackFile.ObjectType.Tag => "tag",
+
+                _ =>
+                throw new ArgumentOutOfRangeException(nameof(type), type, "Not a resolved object type.")
+            };
+
+        var header = string.Create(CultureInfo.InvariantCulture, $"{typeName} {data.Length}\0");
+
+        // SHA-1 is required for compatibility with SHA-1 Git repositories.
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+        hash.AppendData(Encoding.ASCII.GetBytes(header));
+        hash.AppendData(data);
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
     /// <summary>
     /// Gets the immediate files contained in a Git tree.
     /// </summary>
@@ -242,7 +266,7 @@ public static partial class GitObjects
 
         foreach (var entry in tree.Entries)
         {
-            if (entry.Mode.StartsWith("100")) // Regular file
+            if (entry.Mode.StartsWith("100", StringComparison.Ordinal)) // Regular file
             {
                 if (objectsByHashBase16.TryGetValue(entry.HashBase16, out var blobObject))
                 {
@@ -294,7 +318,7 @@ public static partial class GitObjects
         {
             var filePath = pathPrefix.Concat([entry.Name]).ToArray();
 
-            if (entry.Mode.StartsWith("100")) // Regular file
+            if (entry.Mode.StartsWith("100", StringComparison.Ordinal)) // Regular file
             {
                 var blobObject = getObjectByHashBase16(entry.HashBase16);
 

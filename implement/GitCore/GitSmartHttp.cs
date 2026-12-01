@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Text;
@@ -214,7 +215,7 @@ public static class GitSmartHttp
         httpClient ??= s_httpClient;
 
         // Ensure the URL ends with .git
-        if (!gitUrl.EndsWith(".git"))
+        if (!gitUrl.EndsWith(".git", StringComparison.Ordinal))
         {
             gitUrl = $"{gitUrl}.git";
         }
@@ -299,7 +300,7 @@ public static class GitSmartHttp
                 var sha = line.Substring(4, 40);
                 var rest = line[44..].Trim();
 
-                if (rest.StartsWith(refName))
+                if (rest.StartsWith(refName, StringComparison.Ordinal))
                 {
                     return sha;
                 }
@@ -358,7 +359,7 @@ public static class GitSmartHttp
         httpClient ??= s_httpClient;
 
         // Ensure the URL ends with .git
-        if (!gitUrl.EndsWith(".git"))
+        if (!gitUrl.EndsWith(".git", StringComparison.Ordinal))
         {
             gitUrl = $"{gitUrl}.git";
         }
@@ -455,7 +456,7 @@ public static class GitSmartHttp
         // For shallow clones, request specific depth (only this commit, not its history)
         if (shallowDepth.HasValue)
         {
-            var shallowLine = $"deepen {shallowDepth.Value}\n";
+            var shallowLine = string.Create(CultureInfo.InvariantCulture, $"deepen {shallowDepth.Value}\n");
             WritePktLine(ms, shallowLine);
         }
 
@@ -486,7 +487,7 @@ public static class GitSmartHttp
         {
             var lineBytes = Encoding.UTF8.GetBytes(line);
             var length = lineBytes.Length + 4; // +4 for the length prefix itself
-            var lengthHex = length.ToString("x4");
+            var lengthHex = length.ToString("x4", CultureInfo.InvariantCulture);
             stream.Write(Encoding.UTF8.GetBytes(lengthHex));
             stream.Write(lineBytes);
         }

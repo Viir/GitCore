@@ -7,7 +7,6 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -2194,11 +2193,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
 
     private void ValidateObjectHash(GitObject gitObject)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-        var header = Encoding.ASCII.GetBytes($"{ObjectTypeName(gitObject.Type)} {gitObject.Data.Length}\0");
-        hash.AppendData(header);
-        hash.AppendData(gitObject.Data.Span);
-        var actual = Convert.ToHexStringLower(hash.GetHashAndReset());
+        var actual = GitObjects.ComputeObjectId(gitObject.Type, gitObject.Data.Span);
 
         if (!actual.Equals(gitObject.ObjectId, StringComparison.Ordinal))
         {
@@ -2210,21 +2205,6 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
                     objectType: gitObject.Type,
                     expectedSize: gitObject.Size));
         }
-    }
-
-    private static string ObjectTypeName(PackFile.ObjectType objectType)
-    {
-        return
-            objectType switch
-            {
-                PackFile.ObjectType.Commit => "commit",
-                PackFile.ObjectType.Tree => "tree",
-                PackFile.ObjectType.Blob => "blob",
-                PackFile.ObjectType.Tag => "tag",
-
-                _ =>
-                throw new ArgumentOutOfRangeException(nameof(objectType), objectType, "Not a resolved object type.")
-            };
     }
 
     private GitErrorContext PackErrorContext(

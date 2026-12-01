@@ -131,21 +131,6 @@ public static class PackFile
 
         var offset = 12; // Start after pack header
 
-        // Helper to calculate SHA1 of an object with reduced allocations
-        static string CalculateObjectSHA1(ObjectType objectType, byte[] data)
-        {
-            var typeString = objectType.ToString().ToLower();
-            var headerString = $"{typeString} {data.Length}\0";
-            var headerBytes = System.Text.Encoding.UTF8.GetByteCount(headerString);
-
-            var buffer = new byte[headerBytes + data.Length];
-            System.Text.Encoding.UTF8.GetBytes(headerString, buffer.AsSpan()[..headerBytes]);
-            data.AsSpan().CopyTo(buffer.AsSpan()[headerBytes..]);
-
-            var sha1 = System.Security.Cryptography.SHA1.HashData(buffer);
-            return Convert.ToHexStringLower(sha1);
-        }
-
         // Parse objects sequentially
         for (var i = 0; i < objectCount; i++)
         {
@@ -194,7 +179,7 @@ public static class PackFile
 
                 // Apply delta to reconstruct object
                 var reconstructedData = ApplyDelta(baseObj.Data, deltaData);
-                var sha1 = CalculateObjectSHA1(baseObj.Type, reconstructedData);
+                var sha1 = GitObjects.ComputeObjectId(baseObj.Type, reconstructedData);
 
                 // Store for potential future delta references
                 objectsByOffset[startOffset] = (baseObj.Type, reconstructedData, sha1);
@@ -227,7 +212,7 @@ public static class PackFile
 
                 // Apply delta to reconstruct object
                 var reconstructedData = ApplyDelta(baseObj.Data, deltaData);
-                var sha1 = CalculateObjectSHA1(baseObj.Type, reconstructedData);
+                var sha1 = GitObjects.ComputeObjectId(baseObj.Type, reconstructedData);
 
                 // Store for potential future delta references
                 objectsByOffset[startOffset] = (baseObj.Type, reconstructedData, sha1);
@@ -246,7 +231,7 @@ public static class PackFile
                 var compressedData = sourceArray.AsSpan().Slice(offset, compressedLength);
                 var decompressedData = DecompressZlib(compressedData, (int)size);
 
-                var sha1 = CalculateObjectSHA1(objectType, decompressedData);
+                var sha1 = GitObjects.ComputeObjectId(objectType, decompressedData);
 
                 // Store for potential future delta references
                 objectsByOffset[startOffset] = (objectType, decompressedData, sha1);
@@ -419,15 +404,7 @@ public static class PackFile
             // Create PackObject
             var packObject = new PackObject(objectType, decompressedData.Length, decompressedData, entry.SHA1base16);
 
-            // Verify SHA1 matches
-            var objectHeader =
-                System.Text.Encoding.UTF8.GetBytes($"{objectType.ToString().ToLower()} {decompressedData.Length}\0");
-
-            var dataForHash = new byte[objectHeader.Length + decompressedData.Length];
-            Array.Copy(objectHeader, 0, dataForHash, 0, objectHeader.Length);
-            Array.Copy(decompressedData, 0, dataForHash, objectHeader.Length, decompressedData.Length);
-            var sha1 = System.Security.Cryptography.SHA1.HashData(dataForHash);
-            var sha1Hex = Convert.ToHexStringLower(sha1);
+            var sha1Hex = GitObjects.ComputeObjectId(objectType, decompressedData);
 
             if (sha1Hex != entry.SHA1base16)
             {

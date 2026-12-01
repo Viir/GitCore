@@ -1,12 +1,42 @@
 using AwesomeAssertions;
 using System;
+using System.Globalization;
 using System.Linq;
+using System.Text;
 using Xunit;
 
 namespace GitCore.UnitTests;
 
 public class ParseCommitTests
 {
+    [Fact]
+    public void Parse_commit_headers_requires_exact_tokens()
+    {
+        var originalCulture = CultureInfo.CurrentCulture;
+
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
+            var treeId = new string('a', 40);
+            var parentId = new string('b', 40);
+
+            var data =
+                Encoding.UTF8.GetBytes(
+                    $"tree {treeId}\nparent {parentId}\npa\u00adrent {new string('c', 40)}\n" +
+                    "author Test <test@example.com> 0 +0000\n" +
+                    "committer Test <test@example.com> 0 +0000\n\nTest\n");
+
+            var commit = GitObjects.ParseCommit(data);
+
+            commit.TreeHash.Should().Be(treeId);
+            commit.ParentHashes.Should().Equal(parentId);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+    }
+
     [Fact]
     public void Parse_commit_properties_from_test_data_2025_10_27()
     {

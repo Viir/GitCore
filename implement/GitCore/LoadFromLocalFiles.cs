@@ -199,18 +199,7 @@ public static class LoadFromLocalFiles
             stream.Write(hashBytes);
         }
 
-        var treeData = stream.ToArray();
-
-        // Compute SHA1 of "tree <size>\0<data>"
-        var headerStr = $"tree {treeData.Length}\0";
-        var headerBytes = Encoding.UTF8.GetBytes(headerStr);
-        var fullData = new byte[headerBytes.Length + treeData.Length];
-        Array.Copy(headerBytes, fullData, headerBytes.Length);
-        Array.Copy(treeData, 0, fullData, headerBytes.Length, treeData.Length);
-
-        // SHA-1 is used intentionally here for Git protocol compatibility, not for security purposes.
-        var sha1 = System.Security.Cryptography.SHA1.HashData(fullData);
-        return Convert.ToHexStringLower(sha1);
+        return GitObjects.ComputeObjectId(PackFile.ObjectType.Tree, stream.GetBuffer().AsSpan(0, (int)stream.Length));
     }
 
     /// <summary>

@@ -334,13 +334,7 @@ public static class PackIndex
                 var compressedData = sourceArray.AsSpan().Slice(offset, compressedLength);
                 var decompressed = PackFile.DecompressZlib(compressedData, (int)size);
 
-                // Calculate SHA1
-                var objectHeader = System.Text.Encoding.UTF8.GetBytes($"{objectType.ToString().ToLower()} {size}\0");
-                var dataForHash = new byte[objectHeader.Length + decompressed.Length];
-                Array.Copy(objectHeader, 0, dataForHash, 0, objectHeader.Length);
-                Array.Copy(decompressed, 0, dataForHash, objectHeader.Length, decompressed.Length);
-                var sha1 = System.Security.Cryptography.SHA1.HashData(dataForHash);
-                var sha1Hex = Convert.ToHexStringLower(sha1);
+                var sha1Hex = GitObjects.ComputeObjectId(objectType, decompressed);
 
                 regularObjects.Add((startOffset, sha1Hex, crc32));
                 offset += compressedLength;
@@ -447,15 +441,7 @@ public static class PackIndex
         {
             var (reconstructedData, baseType) = GetObjectDataByOffset(delta.Offset);
 
-            // Calculate SHA1 of the reconstructed object
-            var objectHeader =
-                System.Text.Encoding.UTF8.GetBytes($"{baseType.ToString().ToLower()} {reconstructedData.Length}\0");
-
-            var dataForHash = new byte[objectHeader.Length + reconstructedData.Length];
-            Array.Copy(objectHeader, 0, dataForHash, 0, objectHeader.Length);
-            Array.Copy(reconstructedData, 0, dataForHash, objectHeader.Length, reconstructedData.Length);
-            var sha1 = System.Security.Cryptography.SHA1.HashData(dataForHash);
-            var sha1Hex = Convert.ToHexStringLower(sha1);
+            var sha1Hex = GitObjects.ComputeObjectId(baseType, reconstructedData);
 
             reconstructedObjects.Add((delta.Offset, sha1Hex, delta.CRC32));
         }
