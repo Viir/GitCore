@@ -1,4 +1,3 @@
-using Microsoft.Win32.SafeHandles;
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
@@ -11,14 +10,21 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
+using static GitCore.GitObjects;
+
 namespace GitCore;
 
 /// <summary>
 /// Provides bounded, indexed, random-access reads from a local Git object database.
 /// </summary>
-public sealed partial class LocalGitRepository : IGitObjectDatabase
+public sealed partial class LocalGitRepository :
+    IGitObjectDatabase, IGitObjectSource, IGitObjectInfoSource, IGitRepositoryStateSource
 {
     private readonly LocalRepositoryOptions _options;
+
+    private readonly GitDirectoryState _state;
+
+    private readonly GitObjectReader _objectReader;
 
     private readonly Dictionary<string, ObjectLocation> _locations = new(StringComparer.Ordinal);
 
@@ -35,23 +41,37 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
     private bool _disposed;
 
     private LocalGitRepository(
-        RepositoryLayout layout,
+        string repositoryPath,
+        GitDirectoryState state,
         LocalRepositoryOptions options,
-        IReadOnlyList<string> promisorRemotes,
-        IReadOnlyList<string> partialCloneFilters)
+        IReadOnlyList<GitDirectoryLocation> objectDirectories)
     {
-        RepositoryPath = layout.RepositoryPath;
-        GitDirectory = layout.GitDirectory;
-        CommonGitDirectory = layout.CommonGitDirectory;
-        ObjectDirectories = layout.ObjectDirectories;
-        PromisorRemotes = promisorRemotes;
-        PartialCloneFilters = partialCloneFilters;
-        IsPartialClone = promisorRemotes.Count > 0;
+        RepositoryPath = repositoryPath;
+        GitDirectory = state.WorktreeGitDirectory.DisplayPath();
+        CommonGitDirectory = state.CommonGitDirectory.DisplayPath();
+        ObjectDirectories = Array.AsReadOnly(objectDirectories.Select(directory => directory.DisplayPath()).ToArray());
+        PromisorRemotes = state.PromisorRemotes;
+        PartialCloneFilters = state.PartialCloneFilters;
+        IsPartialClone = PromisorRemotes.Count > 0;
         _options = options;
+        _state = state;
+
+        _objectReader =
+            new GitObjectReader(
+                this,
+                this,
+                options.MaximumTreeDepth,
+                context => context with
+                {
+                    RepositoryPath = RepositoryPath,
+                    IsPartialClone = IsPartialClone,
+                    PromisorRemotes = PromisorRemotes,
+                    ObjectDirectories = ObjectDirectories
+                });
 
         try
         {
-            IndexObjectStores();
+            IndexObjectStores(objectDirectories);
         }
         catch
         {
@@ -67,17 +87,17 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
     }
 
     /// <summary>
-    /// Gets the original worktree, Git directory, or bare repository path supplied to <see cref="Open"/>.
+    /// Gets the original native repository path or the worktree Git directory's virtual path.
     /// </summary>
     public string RepositoryPath { get; }
 
     /// <summary>
-    /// Gets the per-worktree Git directory.
+    /// Gets the per-worktree Git directory's display path.
     /// </summary>
     public string GitDirectory { get; }
 
     /// <summary>
-    /// Gets the common Git directory containing shared objects and references.
+    /// Gets the display path of the common Git directory containing shared objects and references.
     /// </summary>
     public string CommonGitDirectory { get; }
 
@@ -119,8 +139,38 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
         ValidateOptions(options);
 
         var layout = DiscoverLayout(repositoryPath);
-        var (promisorRemotes, partialCloneFilters) = ReadPartialCloneConfiguration(layout);
-        return new LocalGitRepository(layout, options, promisorRemotes, partialCloneFilters);
+
+        return
+            new LocalGitRepository(
+                layout.RepositoryPath,
+                CreatePhysicalState(layout),
+                options,
+                [.. layout.ObjectDirectories.Select(PhysicalDirectory)]);
+    }
+
+    /// <summary>
+    /// Opens a Git directory over explicitly supplied path stores, without native repository discovery.
+    /// Pack files must expose their length and support seek or positional reads.
+    /// Locations must be supplied for linked worktrees and alternates
+    /// rather than being discovered from gitdir, commondir, or alternates files.
+    /// </summary>
+    /// <param name="state">The worktree and shared Git directory state.</param>
+    /// <param name="objectDirectories">Object directories in lookup order. Defaults to objects under the common Git directory.</param>
+    /// <param name="options">Object access options. The inspection APIs never fetch missing objects.</param>
+    public static LocalGitRepository OpenFromStorage(
+        GitDirectoryState state,
+        IReadOnlyList<GitDirectoryLocation>? objectDirectories = null,
+        LocalRepositoryOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        options ??= new LocalRepositoryOptions();
+        ValidateOptions(options);
+        var directories = objectDirectories?.ToArray() ?? [state.CommonGitDirectory.Child("objects")];
+
+        foreach (var directory in directories)
+            ArgumentNullException.ThrowIfNull(directory);
+
+        return new LocalGitRepository(state.WorktreeGitDirectory.DisplayPath(), state, options, directories);
     }
 
     /// <summary>
@@ -422,7 +472,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
         string reference)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(repositoryPath);
-        return ResolveReferenceFromLayout(DiscoverLayout(repositoryPath), reference);
+        return CreatePhysicalState(DiscoverLayout(repositoryPath)).ResolveReference(reference);
     }
 
     /// <summary>
@@ -432,14 +482,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
     {
         ThrowIfDisposed();
 
-        return
-            ResolveReferenceFromLayout(
-                new RepositoryLayout(
-                    RepositoryPath,
-                    GitDirectory,
-                    CommonGitDirectory,
-                    ObjectDirectories),
-                reference);
+        return _state.ResolveReference(reference);
     }
 
     /// <summary>
@@ -624,66 +667,62 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
         }
     }
 
-    private void IndexObjectStores()
+    private void IndexObjectStores(IReadOnlyList<GitDirectoryLocation> objectDirectories)
     {
-        foreach (var objectDirectory in ObjectDirectories)
+        foreach (var objectDirectory in objectDirectories)
         {
             IndexLooseObjects(objectDirectory);
             IndexPacks(objectDirectory);
         }
     }
 
-    private void IndexLooseObjects(string objectDirectory)
+    private void IndexLooseObjects(GitDirectoryLocation objectDirectory)
     {
-        if (!Directory.Exists(objectDirectory))
-            return;
-
-        foreach (var directory in Directory.EnumerateDirectories(objectDirectory))
+        foreach (var directory in objectDirectory.EnumerateEntries())
         {
-            var directoryName = Path.GetFileName(directory);
+            var directoryName = directory.Name;
 
-            if (directoryName.Length is not 2 || !directoryName.All(IsLowerHex))
+            if (!directory.IsDirectory || directoryName.Length is not 2 || !directoryName.All(IsLowerHex))
                 continue;
 
-            foreach (var file in Directory.EnumerateFiles(directory))
+            foreach (var file in objectDirectory.EnumerateEntries(directoryName))
             {
-                var fileName = Path.GetFileName(file);
+                var fileName = file.Name;
 
-                if (fileName.Length is not 38 || !fileName.All(IsLowerHex))
+                if (file.IsDirectory || fileName.Length is not 38 || !fileName.All(IsLowerHex))
                     continue;
 
-                _locations.TryAdd(directoryName + fileName, new LooseObjectLocation(file));
+                _locations.TryAdd(
+                    directoryName + fileName,
+                    new LooseObjectLocation(objectDirectory, directoryName + "/" + fileName));
             }
         }
     }
 
-    private void IndexPacks(string objectDirectory)
+    private void IndexPacks(GitDirectoryLocation objectDirectory)
     {
-        var packDirectory = Path.Combine(objectDirectory, "pack");
+        var packDirectory = objectDirectory.Child("pack");
 
-        if (!Directory.Exists(packDirectory))
-            return;
-
-        foreach (var indexPath in Directory.EnumerateFiles(packDirectory, "*.idx").Order(StringComparer.Ordinal))
+        foreach (var indexName in packDirectory.EnumerateEntries()
+            .Where(entry => !entry.IsDirectory && entry.Name.EndsWith(".idx", StringComparison.Ordinal))
+            .Select(entry => entry.Name).Order(StringComparer.Ordinal))
         {
-            var packPath = Path.ChangeExtension(indexPath, ".pack");
-
-            if (!File.Exists(packPath))
-            {
-                throw new InvalidPackIndexException(
-                    $"Pack index {indexPath} has no companion pack file at {packPath}.",
-                    CreateErrorContext(
-                        "Open",
-                        packPath: packPath,
-                        indexPath: indexPath));
-            }
+            var packName = indexName[..^4] + ".pack";
+            var indexPath = packDirectory.DisplayPath(indexName);
+            var packPath = packDirectory.DisplayPath(packName);
 
             IReadOnlyList<PackIndex.IndexEntry> entries;
-            byte[] indexData;
+            ReadOnlyMemory<byte> indexData;
 
             try
             {
-                indexData = File.ReadAllBytes(indexPath);
+                using var indexStream =
+                    packDirectory.OpenRead(indexName)
+                    ?? throw new FileNotFoundException($"Pack index {indexPath} disappeared.", indexPath);
+
+                using var buffer = new MemoryStream();
+                indexStream.CopyTo(buffer);
+                indexData = buffer.GetBuffer().AsMemory(0, checked((int)buffer.Length));
                 entries = PackIndex.ParsePackIndexV2(indexData, indexPath);
             }
             catch (InvalidPackIndexException exception)
@@ -709,8 +748,8 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
                     exception);
             }
 
-            var packChecksum = indexData.AsMemory(indexData.Length - 40, 20);
-            var pack = OpenPack(packPath, indexPath, entries, packChecksum);
+            var packChecksum = indexData[^40..^20];
+            var pack = OpenPack(packDirectory, packName, indexPath, entries, packChecksum);
             _packs.Add(pack);
 
             foreach (var entry in entries)
@@ -729,23 +768,28 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
     }
 
     private PackInfo OpenPack(
-        string packPath,
+        GitDirectoryLocation packDirectory,
+        string packName,
         string indexPath,
         IReadOnlyList<PackIndex.IndexEntry> entries,
         ReadOnlyMemory<byte> expectedPackChecksum)
     {
-        FileStream? stream = null;
+        var packPath = packDirectory.DisplayPath(packName);
+        Stream? stream = null;
 
         try
         {
             stream =
-                new FileStream(
-                    packPath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete,
-                    bufferSize: 1,
-                    FileOptions.RandomAccess);
+                packDirectory.OpenRead(packName)
+                ?? throw new InvalidPackIndexException(
+                    $"Pack index {indexPath} has no companion pack file at {packPath}.",
+                    CreateErrorContext("Open", packPath: packPath, indexPath: indexPath));
+
+            if (!stream.CanSeek && stream is not IGitRandomAccessRead)
+            {
+                throw new NotSupportedException(
+                    $"Pack file {packPath} requires a stream with a known length and seek or positional read support.");
+            }
 
             var packLength = stream.Length;
 
@@ -762,7 +806,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
             }
 
             Span<byte> header = stackalloc byte[12];
-            ReadExactly(stream.SafeFileHandle, header, 0, packPath, null);
+            ReadExactly(stream, header, 0, packPath, null);
 
             if (!header[..4].SequenceEqual("PACK"u8))
             {
@@ -809,7 +853,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
             Span<byte> actualPackChecksum = stackalloc byte[20];
 
             ReadExactly(
-                stream.SafeFileHandle,
+                stream,
                 actualPackChecksum,
                 dataEnd,
                 packPath,
@@ -899,7 +943,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
         if (TryGetCached(objectId, out var cached))
             return cached;
 
-        if (!resolution.Visited.Add($"object:{objectId}"))
+        if (!resolution.VisitedObjects.Add(objectId))
         {
             throw new InvalidPackObjectException(
                 $"Delta cycle detected while resolving object {objectId}.",
@@ -938,7 +982,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
         }
         finally
         {
-            resolution.Visited.Remove($"object:{objectId}");
+            resolution.VisitedObjects.Remove(objectId);
         }
     }
 
@@ -949,7 +993,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
     {
         try
         {
-            using var input = OpenLooseObject(location);
+            using var input = location.Directory.OpenRead(location.Name);
 
             if (input is null)
                 return null;
@@ -1001,29 +1045,6 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
                     objectId: objectId,
                     storagePath: location.Path),
                 exception);
-        }
-    }
-
-    private static FileStream? OpenLooseObject(LooseObjectLocation location)
-    {
-        try
-        {
-            return
-                new FileStream(
-                    location.Path,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete,
-                    bufferSize: 4_096,
-                    FileOptions.SequentialScan);
-        }
-        catch (FileNotFoundException)
-        {
-            return null;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return null;
         }
     }
 
@@ -1087,7 +1108,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
 
         return
             new RandomAccessRegionStream(
-                pack.Stream.SafeFileHandle,
+                pack.Stream,
                 entry.Offset,
                 regionEnd - entry.Offset,
                 bytes =>
@@ -1166,9 +1187,9 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
         int deltaDepth,
         CancellationToken cancellationToken)
     {
-        var key = $"pack:{pack.Path}:{entry.Offset}";
+        var key = (pack, entry.Offset);
 
-        if (!resolution.Visited.Add(key))
+        if (!resolution.VisitedPackEntries.Add(key))
         {
             throw new InvalidPackObjectException(
                 $"Delta cycle detected at pack offset {entry.Offset} in {pack.Path}.",
@@ -1279,7 +1300,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
         }
         finally
         {
-            resolution.Visited.Remove(key);
+            resolution.VisitedPackEntries.Remove(key);
         }
     }
 
@@ -1980,180 +2001,10 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
         return result.AsReadOnly();
     }
 
-    private static (IReadOnlyList<string> PromisorRemotes, IReadOnlyList<string> Filters)
-        ReadPartialCloneConfiguration(RepositoryLayout layout)
-    {
-        var remotes = new HashSet<string>(StringComparer.Ordinal);
-        var filters = new HashSet<string>(StringComparer.Ordinal);
+    private static GitDirectoryLocation PhysicalDirectory(string path) => new(new PhysicalGitPathStorage(path));
 
-        foreach (var configPath in new[]
-        {
-            Path.Combine(layout.CommonGitDirectory, "config"),
-            Path.Combine(layout.GitDirectory, "config.worktree")
-        }.Distinct(PathComparer))
-        {
-            if (!File.Exists(configPath))
-                continue;
-
-            string? section = null;
-
-            foreach (var rawLine in File.ReadLines(configPath))
-            {
-                var line = rawLine.Trim();
-
-                if (line.Length is 0 || line[0] is '#' or ';')
-                    continue;
-
-                if (line[0] is '[' && line[^1] is ']')
-                {
-                    section = line[1..^1].Trim();
-                    continue;
-                }
-
-                var equals = line.IndexOf('=');
-
-                if (equals < 0 || section is null)
-                    continue;
-
-                var key = line[..equals].Trim();
-                var value = line[(equals + 1)..].Trim().Trim('"');
-
-                if (section.Equals("extensions", StringComparison.OrdinalIgnoreCase) &&
-                    key.Equals("partialClone", StringComparison.OrdinalIgnoreCase) &&
-                    value.Length > 0)
-                {
-                    remotes.Add(value);
-                    continue;
-                }
-
-                if (!TryParseRemoteSection(section, out var remoteName))
-                    continue;
-
-                if (key.Equals("promisor", StringComparison.OrdinalIgnoreCase) &&
-                    IsTrue(value))
-                {
-                    remotes.Add(remoteName);
-                }
-                else if (key.Equals("partialclonefilter", StringComparison.OrdinalIgnoreCase) &&
-                    value.Length > 0)
-                {
-                    filters.Add(value);
-                }
-            }
-        }
-
-        return
-            (remotes.Order(StringComparer.Ordinal).ToArray(),
-            filters.Order(StringComparer.Ordinal).ToArray());
-    }
-
-    private static string? ResolveReferenceFromLayout(
-        RepositoryLayout layout,
-        string reference)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(reference);
-
-        if (TryNormalizeObjectId(reference, out var directObjectId))
-            return directObjectId;
-
-        var visited = new HashSet<string>(StringComparer.Ordinal);
-        var current = reference.Replace('\\', '/');
-
-        for (var depth = 0; depth < 64; depth++)
-        {
-            if (!visited.Add(current))
-            {
-                throw new GitRepositoryException(
-                    $"Symbolic reference cycle detected while resolving {reference}.",
-                    new GitErrorContext(
-                        "ResolveReference",
-                        layout.RepositoryPath,
-                        ObjectDirectories: layout.ObjectDirectories));
-            }
-
-            var content = ReadLooseReference(layout, current);
-
-            if (content is null)
-                return ResolveFromPackedRefs(layout, current);
-
-            if (content.StartsWith("ref: ", StringComparison.Ordinal))
-            {
-                current = content[5..].Trim();
-                continue;
-            }
-
-            return TryNormalizeObjectId(content.Trim(), out var objectId) ? objectId : null;
-        }
-
-        throw new GitResourceLimitException(
-            $"Symbolic reference {reference} exceeded the maximum resolution depth of 64.",
-            new GitErrorContext(
-                "ResolveReference",
-                layout.RepositoryPath,
-                ConfiguredLimit: 64,
-                ObservedValue: 65,
-                ObjectDirectories: layout.ObjectDirectories));
-    }
-
-    private static string? ReadLooseReference(
-        RepositoryLayout layout,
-        string reference)
-    {
-        foreach (var directory in new[] { layout.GitDirectory, layout.CommonGitDirectory }
-            .Distinct(PathComparer))
-        {
-            var path = GetSafeReferencePath(directory, reference);
-
-            if (File.Exists(path))
-                return File.ReadAllText(path).Trim();
-        }
-
-        return null;
-    }
-
-    private static string? ResolveFromPackedRefs(
-        RepositoryLayout layout,
-        string reference)
-    {
-        foreach (var directory in new[] { layout.GitDirectory, layout.CommonGitDirectory }
-            .Distinct(PathComparer))
-        {
-            var packedRefsPath = Path.Combine(directory, "packed-refs");
-
-            if (!File.Exists(packedRefsPath))
-                continue;
-
-            foreach (var line in File.ReadLines(packedRefsPath))
-            {
-                if (line.Length is 0 || line[0] is '#' or '^')
-                    continue;
-
-                var separator = line.IndexOf(' ');
-
-                if (separator <= 0 || !line[(separator + 1)..].Equals(reference, StringComparison.Ordinal))
-                    continue;
-
-                return TryNormalizeObjectId(line[..separator], out var objectId) ? objectId : null;
-            }
-        }
-
-        return null;
-    }
-
-    private static string GetSafeReferencePath(string gitDirectory, string reference)
-    {
-        if (Path.IsPathRooted(reference))
-            throw new ArgumentException("Git references must be relative.", nameof(reference));
-
-        var normalized = reference.Replace('/', Path.DirectorySeparatorChar);
-        var path = Path.GetFullPath(Path.Combine(gitDirectory, normalized));
-        var root = Path.GetFullPath(gitDirectory) + Path.DirectorySeparatorChar;
-
-        if (!path.StartsWith(root, PathComparison))
-            throw new ArgumentException($"Git reference escapes the Git directory: {reference}", nameof(reference));
-
-        return path;
-    }
+    private static GitDirectoryState CreatePhysicalState(RepositoryLayout layout) =>
+        new(PhysicalDirectory(layout.GitDirectory), PhysicalDirectory(layout.CommonGitDirectory));
 
     private void ValidateProvidedObject(string requestedObjectId, GitObject provided)
     {
@@ -2271,7 +2122,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
     }
 
     private static void ReadExactly(
-        SafeFileHandle handle,
+        Stream stream,
         Span<byte> destination,
         long fileOffset,
         string packPath,
@@ -2281,7 +2132,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
 
         while (read < destination.Length)
         {
-            var count = RandomAccess.Read(handle, destination[read..], checked(fileOffset + read));
+            var count = ReadAt(stream, destination[read..], checked(fileOffset + read));
 
             if (count is 0)
             {
@@ -2291,6 +2142,18 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
             }
 
             read += count;
+        }
+    }
+
+    private static int ReadAt(Stream stream, Span<byte> destination, long offset)
+    {
+        if (stream is IGitRandomAccessRead positional)
+            return positional.ReadAt(offset, destination);
+
+        lock (stream)
+        {
+            stream.Position = offset;
+            return stream.Read(destination);
         }
     }
 
@@ -2323,60 +2186,6 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
         return (byte)value;
     }
 
-    private static string NormalizeObjectId(string objectId)
-    {
-        if (!TryNormalizeObjectId(objectId, out var normalized))
-        {
-            throw new ArgumentException(
-                "GitCore currently supports full 40-character hexadecimal SHA-1 object identifiers.",
-                nameof(objectId));
-        }
-
-        return normalized;
-    }
-
-    private static bool TryNormalizeObjectId(string objectId, out string normalized)
-    {
-        normalized = objectId.Trim().ToLowerInvariant();
-
-        if (normalized.Length is not 40 || !normalized.All(IsLowerHex))
-        {
-            normalized = string.Empty;
-            return false;
-        }
-
-        return true;
-    }
-
-    private static bool IsLowerHex(char value)
-    {
-        return value is >= '0' and <= '9' or >= 'a' and <= 'f';
-    }
-
-    private static bool TryParseRemoteSection(string section, out string remoteName)
-    {
-        const string Prefix = "remote \"";
-
-        if (section.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase) &&
-            section.EndsWith('"'))
-        {
-            remoteName = section[Prefix.Length..^1];
-            return remoteName.Length > 0;
-        }
-
-        remoteName = string.Empty;
-        return false;
-    }
-
-    private static bool IsTrue(string value)
-    {
-        return
-            value.Equals("true", StringComparison.OrdinalIgnoreCase) ||
-            value.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
-            value.Equals("on", StringComparison.OrdinalIgnoreCase) ||
-            value is "1";
-    }
-
     private void ThrowIfDisposed()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -2390,9 +2199,6 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
     private static StringComparer PathComparer =>
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    private static StringComparison PathComparison =>
-        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-
     private sealed record RepositoryLayout(
         string RepositoryPath,
         string GitDirectory,
@@ -2401,7 +2207,10 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
 
     private abstract record ObjectLocation;
 
-    private sealed record LooseObjectLocation(string Path) : ObjectLocation;
+    private sealed record LooseObjectLocation(GitDirectoryLocation Directory, string Name) : ObjectLocation
+    {
+        public string Path => Directory.DisplayPath(Name);
+    }
 
     private sealed record PackedObjectLocation(
         PackInfo Pack,
@@ -2410,7 +2219,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
     private sealed class PackInfo(
         string path,
         string indexPath,
-        FileStream stream,
+        Stream stream,
         long length,
         IReadOnlyDictionary<string, PackIndex.IndexEntry> entriesById,
         IReadOnlyDictionary<long, PackIndex.IndexEntry> entriesByOffset,
@@ -2420,7 +2229,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
 
         public string IndexPath { get; } = indexPath;
 
-        public FileStream Stream { get; } = stream;
+        public Stream Stream { get; } = stream;
 
         public long Length { get; } = length;
 
@@ -2440,7 +2249,9 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
 
     private sealed class ResolutionContext
     {
-        public HashSet<string> Visited { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> VisitedObjects { get; } = new(StringComparer.Ordinal);
+
+        public HashSet<(PackInfo Pack, long Offset)> VisitedPackEntries { get; } = [];
 
         public Dictionary<string, GitObject> ProvidedObjects { get; } = new(StringComparer.Ordinal);
     }
@@ -2462,13 +2273,11 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
     }
 
     private sealed class RandomAccessRegionStream(
-        SafeFileHandle handle,
+        Stream stream,
         long start,
         long length,
         Action<int> reportRead) : Stream
     {
-        private readonly SafeFileHandle _handle = handle;
-
         private readonly long _start = start;
 
         private readonly long _length = length;
@@ -2504,7 +2313,7 @@ public sealed partial class LocalGitRepository : IGitObjectDatabase
                 return 0;
 
             var requested = (int)Math.Min(buffer.Length, remaining);
-            var count = RandomAccess.Read(_handle, buffer[..requested], checked(_start + _position));
+            var count = ReadAt(stream, buffer[..requested], checked(_start + _position));
             _position += count;
 
             if (count > 0)

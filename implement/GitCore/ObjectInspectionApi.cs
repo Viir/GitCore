@@ -1,7 +1,32 @@
 using System.Collections.Immutable;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace GitCore;
+
+/// <summary>Looks up materialized Git objects in an explicitly supplied source without implicit fetching.</summary>
+/// <remarks>
+/// The reader supplies full lowercase SHA-1 identifiers. Returned data must remain valid after the call.
+/// A missing result describes availability in this source, not reachability from a repository's refs.
+/// Storage failures and cancellations must not be reported as missing objects.
+/// </remarks>
+public interface IGitObjectSource
+{
+    /// <summary>Reads an object if available, or reports the missing object that prevented the read.</summary>
+    ValueTask<GitObjectReadResult<GitObject>> LookupAvailableObjectAsync(
+        string objectId,
+        CancellationToken cancellationToken = default);
+}
+
+/// <summary>Optional support for object metadata without materializing object contents or fetching missing objects.</summary>
+public interface IGitObjectInfoSource
+{
+    /// <summary>Reads available metadata, including a partial value if a required delta base is missing.</summary>
+    ValueTask<GitObjectReadResult<GitObjectInfo>> LookupObjectInfoAsync(
+        string objectId,
+        CancellationToken cancellationToken = default);
+}
 
 /// <summary>Contains information that can be read without materializing an object's contents.</summary>
 /// <param name="Type">The resolved type, or <see langword="null"/> if a delta base is unavailable.</param>

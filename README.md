@@ -113,7 +113,10 @@ as `GitObjectNotFoundException`, `InvalidPackIndexException`, `InvalidPackObject
 
 ### Inspect commits, trees, and object sizes offline
 
-The inspection APIs never call the missing-object provider:
+`GitObjectReader` takes an explicit `IGitObjectSource`, such as a blob-cache adapter,
+the in-memory `Repository`, or a `LocalGitRepository`. It does not need refs, a clock,
+or a filesystem. An optional `IGitObjectInfoSource` provides metadata without
+falling back to payload reads. These APIs never fetch missing objects implicitly:
 
 | API | Reads |
 | --- | --- |
@@ -121,7 +124,6 @@ The inspection APIs never call the missing-object provider:
 | `ReadCommitAsync(commitId)` | Commit metadata, ordered parent IDs, and the root tree ID, without opening any of those references. |
 | `ReadTreeAsync(treeId)` | Immediate entries, including gitlinks and subtrees, without loading their targets. `NameBytes` preserves the filename exactly; `Name` is for display. |
 | `LookupTreeEntryAsync(treeId, path)` | A path of raw filename components relative to a tree, for example `["src"u8.ToArray()]`. A blocked lookup returns the matched prefix length and the next tree ID. The final entry's target is never opened. |
-| `ReadShallowCommitIds()` | Shallow boundaries, separate from the parent IDs actually recorded in a commit. |
 
 Object reads distinguish `Missing` and `MissingPromised` and identify the unavailable object in
 `Error`. A blocked path is distinct from an absent path. If objects have been added to disk
@@ -130,6 +132,34 @@ since opening the repository, reopen it to refresh the object index before resum
 For size analysis, walk tree entries and cache blob sizes by object ID. Walk each path even
 when two paths share a subtree ID. These sizes describe logical Git payloads, not pack or
 checkout disk usage.
+
+### Read repository state and virtual Git directories
+
+Use `GitDirectoryState` to resolve refs and get shallow boundaries or promisor
+configuration without opening an object store. A linked worktree supplies its own
+Git directory for `HEAD` and worktree-private refs, and a common directory for
+shared refs, configuration, and shallow boundaries. The same object reader can
+be reused across worktrees.
+
+```csharp
+var storage = new GitCore.MemoryGitPathStorage(filesByRelativePath);
+var common = new GitCore.GitDirectoryLocation(storage, "repo.git");
+var worktree = new GitCore.GitDirectoryLocation(storage, "repo.git/worktrees/topic");
+var state = new GitCore.GitDirectoryState(worktree, common);
+
+using var repository = GitCore.LocalGitRepository.OpenFromStorage(state);
+var reader = new GitCore.GitObjectReader(repository);
+var head = state.ResolveReference("HEAD");
+```
+
+`IGitPathStorage` is read-only and uses slash-separated paths relative to an
+explicit root. A blob-store adapter can list immediate children by prefix and
+provide a seekable or range-backed pack stream (`IGitRandomAccessRead`) without
+downloading the whole pack. Virtual layouts take explicit worktree, common, and
+alternate object directory locations; native `Open` still discovers these from
+Git's files. For an app-wide object cache, implement `IGitObjectSource` directly
+and pair it with the repository state separately. `GitObjects.ComputeObjectId`
+can verify the content ID at cache ingest without consulting any repository.
 
 ### Select working-tree files for formatting
 

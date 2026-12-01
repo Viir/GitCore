@@ -2,6 +2,7 @@ using AwesomeAssertions;
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -283,6 +284,141 @@ public class LocalGitRepositoryTests
         found.LastEntry!.NameBytes.Should().Equal((byte)0xff);
         found.LastEntry.ObjectId.Should().Be(missingBlobId);
         (await reopened.LookupObjectInfoAsync(missingBlobId)).Status.Should().Be(GitObjectLookupStatus.Missing);
+    }
+
+    [Fact]
+    public async Task Object_reader_resumes_a_blocked_lookup_from_an_in_memory_object_source()
+    {
+        var blob = MemoryObject(PackFile.ObjectType.Blob, "test content"u8.ToArray());
+        var subtree = MemoryObject(PackFile.ObjectType.Tree, EncodeTree(("100644", "file", blob.SHA1base16)));
+        var root = MemoryObject(PackFile.ObjectType.Tree, EncodeTree(("40000", "dir", subtree.SHA1base16)));
+        var parent = new string('a', 40);
+
+        var commit =
+            MemoryObject(
+                PackFile.ObjectType.Commit,
+                Encoding.UTF8.GetBytes(
+                    $"tree {root.SHA1base16}\nparent {parent}\n" +
+                    "author Test <test@example.com> 0 +0000\ncommitter Test <test@example.com> 0 +0000\n\nTest\n"));
+
+        var store =
+            Repository.Empty.WithObjects(
+                new[] { root, commit }.ToImmutableDictionary(obj => obj.SHA1base16, StringComparer.Ordinal));
+
+        var reader = new GitObjectReader(store);
+
+        var parsed = await reader.ReadCommitAsync(commit.SHA1base16.ToUpperInvariant());
+        parsed.Value!.ParentHashes.Should().Equal(parent);
+        parsed.Value.TreeHash.Should().Be(root.SHA1base16);
+
+        ReadOnlyMemory<byte> file = "file"u8.ToArray();
+        var blocked = await reader.LookupTreeEntryAsync(root.SHA1base16, ["dir"u8.ToArray(), file]);
+        blocked.Status.Should().Be(GitTreePathStatus.Blocked);
+        blocked.MatchedComponents.Should().Be(1);
+        blocked.BlockedTreeId.Should().Be(subtree.SHA1base16);
+        blocked.Error!.ObjectId.Should().Be(subtree.SHA1base16);
+
+        var expanded =
+            store.WithObjects(ImmutableDictionary<string, PackFile.PackObject>.Empty.Add(subtree.SHA1base16, subtree));
+
+        var resumed = await new GitObjectReader(expanded).LookupTreeEntryAsync(blocked.BlockedTreeId!, [file]);
+        resumed.Status.Should().Be(GitTreePathStatus.Found);
+        resumed.LastEntry!.ObjectId.Should().Be(blob.SHA1base16);
+
+        (await new GitObjectReader(expanded).LookupObjectInfoAsync(blob.SHA1base16)).Status
+            .Should().Be(GitObjectLookupStatus.Missing);
+
+        var complete =
+            expanded.WithObjects(ImmutableDictionary<string, PackFile.PackObject>.Empty.Add(blob.SHA1base16, blob));
+
+        (await new GitObjectReader(complete).LookupObjectInfoAsync(blob.SHA1base16)).Value
+            .Should().Be(new GitObjectInfo(PackFile.ObjectType.Blob, blob.Size));
+    }
+
+    [Fact]
+    public async Task Object_reader_never_falls_back_to_payload_reads_for_metadata()
+    {
+        var source = new PayloadOnlySource();
+        var id = new string('a', 40);
+        var reader = new GitObjectReader(source);
+
+        Func<Task> lookupWithoutMetadata = async () => await reader.LookupObjectInfoAsync(id);
+        await lookupWithoutMetadata.Should().ThrowAsync<NotSupportedException>();
+        var withMetadata = new GitObjectReader(source, Repository.Empty);
+        (await withMetadata.LookupObjectInfoAsync(id)).Status.Should().Be(GitObjectLookupStatus.Missing);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Opens_virtual_git_directories_with_shared_state_and_separate_worktree_heads(bool useRangeReads)
+    {
+        const string PackName = "pack-f0af0a07967292ae02df043ff4169bee06f6c143";
+        const string CommitId = "14eb05f5beac67cdf2a229394baa626338a3d92e";
+        var fixture = TestData.LoadTestDataFiles_2025_10_27();
+        var looseBlob = MemoryObject(PackFile.ObjectType.Blob, "virtual loose blob"u8.ToArray());
+        var indexPath = "shared/objects/pack/" + PackName + ".idx";
+        var packPath = "shared/objects/pack/" + PackName + ".pack";
+
+        var fileMap =
+            new Dictionary<string, byte[]>
+            {
+                [packPath] = fixture[["objects", "pack", PackName + ".pack"]].ToArray(),
+                [indexPath] = fixture[["objects", "pack", PackName + ".idx"]].ToArray(),
+                ["shared/packed-refs"] = Encoding.UTF8.GetBytes($"{CommitId} refs/heads/main\n"),
+                ["shared/shallow"] = Encoding.UTF8.GetBytes($"{CommitId}\n"),
+                ["shared/config"] = "[remote \"origin\"]\n\tpromisor = true\n"u8.ToArray(),
+                ["wt-a/HEAD"] = "ref: refs/heads/main\n"u8.ToArray(),
+                ["wt-b/HEAD"] = Encoding.UTF8.GetBytes($"{looseBlob.SHA1base16}\n"),
+                ["wt-a/refs/heads/main"] = Encoding.UTF8.GetBytes($"{looseBlob.SHA1base16}\n"),
+                ["wt-a/refs/bisect/good"] = Encoding.UTF8.GetBytes($"{CommitId}\n")
+            };
+
+        IGitPathStorage files =
+            useRangeReads
+            ?
+            new RangePackStorage(fileMap, packPath)
+            :
+            new MemoryGitPathStorage(fileMap);
+
+        var alternate =
+            new MemoryGitPathStorage(
+                new Dictionary<string, byte[]>
+                {
+                    [looseBlob.SHA1base16[..2] + "/" + looseBlob.SHA1base16[2..]] =
+                    Compress(
+                        Encoding.ASCII.GetBytes($"blob {looseBlob.Size}\0").Concat(looseBlob.Data.ToArray()).ToArray())
+                });
+
+        var common = new GitDirectoryLocation(files, "shared");
+        var state = new GitDirectoryState(new GitDirectoryLocation(files, "wt-a"), common);
+        var secondState = new GitDirectoryState(new GitDirectoryLocation(files, "wt-b"), common);
+
+        state.ResolveReference("HEAD").Should().Be(CommitId);
+        secondState.ResolveReference("HEAD").Should().Be(looseBlob.SHA1base16);
+        state.ResolveReference("refs/bisect/good").Should().Be(CommitId);
+        secondState.ResolveReference("refs/bisect/good").Should().BeNull();
+        secondState.ReadShallowCommitIds().Should().ContainSingle().Which.Should().Be(CommitId);
+        Action lookupOutsideWorktree = () => state.ResolveReference("../shared/shallow");
+        lookupOutsideWorktree.Should().Throw<ArgumentException>();
+
+        using var repository =
+            LocalGitRepository.OpenFromStorage(
+                state,
+                [new GitDirectoryLocation(files, "shared/objects"), new GitDirectoryLocation(alternate)]);
+
+        var reader = new GitObjectReader(repository);
+        var commit = await reader.ReadCommitAsync(repository.ResolveHead()!);
+        var file = await reader.LookupTreeEntryAsync(commit.Value!.TreeHash, ["README.md"u8.ToArray()]);
+        file.Status.Should().Be(GitTreePathStatus.Found);
+
+        (await reader.LookupObjectInfoAsync(file.LastEntry!.ObjectId)).Value!.Type.Should().Be(
+            PackFile.ObjectType.Blob);
+
+        (await reader.LookupObjectInfoAsync(looseBlob.SHA1base16)).Value!.Size.Should().Be(looseBlob.Size);
+        var looseRead = await repository.LookupAvailableObjectAsync(looseBlob.SHA1base16);
+        looseRead.Value!.Data.ToArray().Should().Equal(looseBlob.Data.ToArray());
+        (await reader.ReadCommitAsync(new string('f', 40))).Status.Should().Be(GitObjectLookupStatus.MissingPromised);
     }
 
     [Fact]
@@ -993,6 +1129,50 @@ public class LocalGitRepositoryTests
         var standardError = process.StandardError.ReadToEnd();
         process.WaitForExit();
         return (process.ExitCode, standardError);
+    }
+
+    private static PackFile.PackObject MemoryObject(PackFile.ObjectType type, byte[] data) =>
+        new(type, data.Length, data, ComputeObjectId(type, data));
+
+    private sealed class PayloadOnlySource : IGitObjectSource
+    {
+        public ValueTask<GitObjectReadResult<GitObject>> LookupAvailableObjectAsync(
+            string objectId,
+            CancellationToken cancellationToken = default)
+        {
+            throw new InvalidOperationException("Metadata requests must not read the payload.");
+        }
+    }
+
+    private sealed class RangePackStorage(Dictionary<string, byte[]> files, string packPath) : IGitPathStorage
+    {
+        private readonly MemoryGitPathStorage _memory = new(files);
+
+        public IEnumerable<GitPathStorageEntry> EnumerateEntries(string directoryPath) =>
+            _memory.EnumerateEntries(directoryPath);
+
+        public Stream? OpenRead(string path) =>
+            path == packPath ? new RangeStream(files[path]) : _memory.OpenRead(path);
+
+        private sealed class RangeStream(byte[] data) : MemoryStream, IGitRandomAccessRead
+        {
+            public override bool CanSeek => false;
+
+            public override long Length => data.LongLength;
+
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            public int ReadAt(long offset, Span<byte> destination)
+            {
+                var length = (int)Math.Min(destination.Length, Length - offset);
+                data.AsSpan((int)offset, length).CopyTo(destination);
+                return length;
+            }
+        }
     }
 
     private sealed class TemporaryRepository : IDisposable

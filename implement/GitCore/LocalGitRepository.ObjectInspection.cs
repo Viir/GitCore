@@ -1,10 +1,11 @@
 using System;
-using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
+
+using static GitCore.GitObjects;
 
 namespace GitCore;
 
@@ -41,14 +42,8 @@ public sealed partial class LocalGitRepository
         string commitId,
         CancellationToken cancellationToken = default)
     {
-        return
-            ValueTask.FromResult(
-                ReadLocalParsedObject(
-                    commitId,
-                    PackFile.ObjectType.Commit,
-                    GitObjects.ParseCommit,
-                    nameof(ReadCommitAsync),
-                    cancellationToken));
+        ThrowIfDisposed();
+        return _objectReader.ReadCommitAsync(commitId, cancellationToken);
     }
 
     /// <summary>
@@ -58,14 +53,8 @@ public sealed partial class LocalGitRepository
         string treeId,
         CancellationToken cancellationToken = default)
     {
-        return
-            ValueTask.FromResult(
-                ReadLocalParsedObject(
-                    treeId,
-                    PackFile.ObjectType.Tree,
-                    GitObjects.ParseTreeWithRawNames,
-                    nameof(ReadTreeAsync),
-                    cancellationToken));
+        ThrowIfDisposed();
+        return _objectReader.ReadTreeAsync(treeId, cancellationToken);
     }
 
     /// <summary>
@@ -79,87 +68,7 @@ public sealed partial class LocalGitRepository
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        cancellationToken.ThrowIfCancellationRequested();
-        ArgumentNullException.ThrowIfNull(path);
-
-        if (path.Count == 0)
-            throw new ArgumentException("Supply at least one path component.", nameof(path));
-
-        foreach (var component in path)
-        {
-            if (component.IsEmpty || component.Span.IndexOfAny((byte)0, (byte)'/') >= 0)
-            {
-                throw new ArgumentException(
-                    "Path components must be non-empty and contain neither NUL nor '/'.",
-                    nameof(path));
-            }
-        }
-
-        var currentTreeId = NormalizeObjectId(treeId);
-        GitTreeEntry? lastEntry = null;
-
-        for (var index = 0; index < path.Count; index++)
-        {
-            if (index > _options.MaximumTreeDepth)
-            {
-                throw new GitResourceLimitException(
-                    $"Tree {currentTreeId} exceeds the configured traversal depth of {_options.MaximumTreeDepth}.",
-                    CreateErrorContext(
-                        nameof(LookupTreeEntryAsync),
-                        treeId: currentTreeId,
-                        configuredLimit: _options.MaximumTreeDepth,
-                        observedValue: index));
-            }
-
-            var result =
-                ReadLocalParsedObject(
-                    currentTreeId,
-                    PackFile.ObjectType.Tree,
-                    GitObjects.ParseTreeWithRawNames,
-                    nameof(LookupTreeEntryAsync),
-                    cancellationToken);
-
-            if (result.Value is not { } tree)
-            {
-                return
-                    ValueTask.FromResult(
-                        new GitTreePathResult(
-                            GitTreePathStatus.Blocked,
-                            index,
-                            lastEntry,
-                            currentTreeId,
-                            result.Error));
-            }
-
-            var name = path[index].Span;
-            GitTreeEntry? matchedEntry = null;
-
-            foreach (var entry in tree.Entries)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                if (entry.NameBytes.AsSpan().SequenceEqual(name))
-                {
-                    matchedEntry = entry;
-                    break;
-                }
-            }
-
-            if (matchedEntry is null)
-                return ValueTask.FromResult(new GitTreePathResult(GitTreePathStatus.NotFound, index, lastEntry));
-
-            lastEntry = matchedEntry;
-
-            if (index + 1 == path.Count)
-                break;
-
-            if (!lastEntry.IsTree)
-                return ValueTask.FromResult(new GitTreePathResult(GitTreePathStatus.NotFound, index + 1, lastEntry));
-
-            currentTreeId = lastEntry.ObjectId;
-        }
-
-        return ValueTask.FromResult(new GitTreePathResult(GitTreePathStatus.Found, path.Count, lastEntry));
+        return _objectReader.LookupTreeEntryAsync(treeId, path, cancellationToken);
     }
 
     /// <summary>
@@ -169,74 +78,34 @@ public sealed partial class LocalGitRepository
     public IReadOnlySet<string> ReadShallowCommitIds()
     {
         ThrowIfDisposed();
-        var path = Path.Combine(CommonGitDirectory, "shallow");
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-
-        try
-        {
-            foreach (var line in File.ReadLines(path))
-            {
-                if (!TryNormalizeObjectId(line, out var id))
-                {
-                    throw new GitRepositoryException(
-                        $"Invalid commit identifier in shallow file {path}.",
-                        CreateErrorContext(nameof(ReadShallowCommitIds), storagePath: path));
-                }
-
-                ids.Add(id);
-            }
-        }
-        catch (FileNotFoundException)
-        {
-            return FrozenSet<string>.Empty;
-        }
-
-        return ids.ToFrozenSet(StringComparer.Ordinal);
+        return _state.ReadShallowCommitIds();
     }
 
-    private GitObjectReadResult<T> ReadLocalParsedObject<T>(
+    /// <summary>Looks up an object without calling the missing-object provider.</summary>
+    public ValueTask<GitObjectReadResult<GitObject>> LookupAvailableObjectAsync(
         string objectId,
-        PackFile.ObjectType expectedType,
-        Func<ReadOnlyMemory<byte>, T> parse,
-        string operation,
-        CancellationToken cancellationToken)
-        where T : class
+        CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
         cancellationToken.ThrowIfCancellationRequested();
         var id = NormalizeObjectId(objectId);
-        GitObject? gitObject;
+        const string Operation = nameof(LookupAvailableObjectAsync);
 
         try
         {
-            gitObject = ResolveLocalObject(id, new ResolutionContext(), 0, cancellationToken);
+            var obj = ResolveLocalObject(id, new ResolutionContext(), 0, cancellationToken);
+
+            return
+                ValueTask.FromResult(
+                    obj is not null
+                    ?
+                    new GitObjectReadResult<GitObject>(id, GitObjectLookupStatus.Found, obj, null)
+                    :
+                    UnavailableObject<GitObject>(id, id, Operation));
         }
         catch (MissingDeltaBaseException missingBase)
         {
-            return UnavailableObject<T>(id, missingBase.ObjectId, operation);
-        }
-
-        if (gitObject is null)
-            return UnavailableObject<T>(id, id, operation);
-
-        if (gitObject.Type != expectedType)
-        {
-            throw new GitRepositoryException(
-                $"Object {id} is {gitObject.Type}, not {expectedType}.",
-                CreateErrorContext(operation, objectId: id, objectType: gitObject.Type));
-        }
-
-        try
-        {
-            return new GitObjectReadResult<T>(id, GitObjectLookupStatus.Found, parse(gitObject.Data), null);
-        }
-        catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException or
-                                          FormatException or ArgumentException or OverflowException)
-        {
-            throw new GitRepositoryException(
-                $"{expectedType} {id} could not be parsed.",
-                CreateErrorContext(operation, objectId: id, objectType: expectedType),
-                exception);
+            return ValueTask.FromResult(UnavailableObject<GitObject>(id, missingBase.ObjectId, Operation));
         }
     }
 
@@ -279,7 +148,7 @@ public sealed partial class LocalGitRepository
 
         try
         {
-            using var input = OpenLooseObject(loose);
+            using var input = loose.Directory.OpenRead(loose.Name);
 
             if (input is null)
                 return (null, id);

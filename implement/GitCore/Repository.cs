@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace GitCore;
 
@@ -6,7 +8,7 @@ namespace GitCore;
 /// Represents an immutable Git repository containing fetched objects (commits, trees, and blobs).
 /// </summary>
 public record Repository(
-    ImmutableDictionary<string, PackFile.PackObject> Objects)
+    ImmutableDictionary<string, PackFile.PackObject> Objects) : IGitObjectSource, IGitObjectInfoSource
 {
     /// <summary>
     /// Creates an empty repository.
@@ -37,5 +39,54 @@ public record Repository(
     public bool ContainsObject(string hash)
     {
         return Objects.ContainsKey(hash);
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<GitObjectReadResult<GitObject>> LookupAvailableObjectAsync(
+        string objectId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var id = GitObjects.NormalizeObjectId(objectId);
+        var obj = GetObject(id);
+
+        return
+            ValueTask.FromResult(
+                Result(
+                    id,
+                    obj is null ? null : new GitObject(obj.Type, obj.Size, obj.Data, id),
+                    nameof(LookupAvailableObjectAsync)));
+    }
+
+    /// <inheritdoc/>
+    public ValueTask<GitObjectReadResult<GitObjectInfo>> LookupObjectInfoAsync(
+        string objectId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var id = GitObjects.NormalizeObjectId(objectId);
+        var obj = GetObject(id);
+
+        return
+            ValueTask.FromResult(
+                Result(
+                    id,
+                    obj is null ? null : new GitObjectInfo(obj.Type, obj.Size),
+                    nameof(LookupObjectInfoAsync)));
+    }
+
+    private static GitObjectReadResult<T> Result<T>(string id, T? value, string operation)
+        where T : class
+    {
+        return
+            value is not null
+            ?
+            new GitObjectReadResult<T>(id, GitObjectLookupStatus.Found, value, null)
+            :
+            new GitObjectReadResult<T>(
+                id,
+                GitObjectLookupStatus.Missing,
+                null,
+                new GitObjectNotFoundException(id, new GitErrorContext(operation, ObjectId: id)));
     }
 }

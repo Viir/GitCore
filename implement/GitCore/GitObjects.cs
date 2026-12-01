@@ -220,7 +220,8 @@ public static partial class GitObjects
         return data;
     }
 
-    internal static string ComputeObjectId(PackFile.ObjectType type, ReadOnlySpan<byte> data)
+    /// <summary>Computes a Git SHA-1 object identifier from its resolved type and payload.</summary>
+    public static string ComputeObjectId(PackFile.ObjectType type, ReadOnlySpan<byte> data)
     {
         var typeName =
             type switch
@@ -242,6 +243,33 @@ public static partial class GitObjects
         hash.AppendData(data);
         return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
+
+    internal static string NormalizeObjectId(string objectId)
+    {
+        ArgumentNullException.ThrowIfNull(objectId);
+
+        if (!TryNormalizeObjectId(objectId, out var normalized))
+        {
+            throw new ArgumentException(
+                "GitCore requires full 40-character hexadecimal SHA-1 object identifiers.",
+                nameof(objectId));
+        }
+
+        return normalized;
+    }
+
+    internal static bool TryNormalizeObjectId(string objectId, out string normalized)
+    {
+        normalized = objectId.Trim().ToLowerInvariant();
+
+        if (normalized.Length is 40 && normalized.All(IsLowerHex))
+            return true;
+
+        normalized = string.Empty;
+        return false;
+    }
+
+    internal static bool IsLowerHex(char value) => value is >= '0' and <= '9' or >= 'a' and <= 'f';
 
     /// <summary>
     /// Gets the immediate files contained in a Git tree.
