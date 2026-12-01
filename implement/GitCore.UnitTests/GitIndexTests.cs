@@ -800,7 +800,7 @@ public class GitIndexTests
         }
 
         bytes.Reverse();
-        return bytes.ToArray();
+        return [.. bytes];
     }
 
     private static byte[] BuildLink(byte[] checksum, byte[] deleted, byte[] replaced) =>

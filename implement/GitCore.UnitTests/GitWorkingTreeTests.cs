@@ -654,7 +654,8 @@ public class GitWorkingTreeTests
 
         storage.AddFile(
             Path.Combine(root, ".git", "config"),
-            "[includeIf \"gitdir:" + gitDirectory.Replace("C:", "D:", StringComparison.Ordinal) + "\"]\npath = extra\n");
+            "[includeIf \"gitdir:" + gitDirectory.Replace("C:", "D:", StringComparison.Ordinal) +
+            "\"]\npath = extra\n");
 
         GitWorkingTree.Open(root, storage).IgnoreCase.Should().BeFalse();
     }
@@ -699,7 +700,7 @@ public class GitWorkingTreeTests
 
     private static byte[] BuildIndex(params string[] paths)
     {
-        return BuildIndexEntries(paths.Select(path => (path, 0x81a4u)).ToArray());
+        return BuildIndexEntries([.. paths.Select(path => (path, 0x81a4u))]);
     }
 
     private static byte[] BuildIndexWithMode(string path, uint mode)
@@ -731,7 +732,7 @@ public class GitWorkingTreeTests
         }
 
         var content = bytes.ToArray();
-        return content.Concat(objectIdLength == 20 ? SHA1.HashData(content) : SHA256.HashData(content)).ToArray();
+        return [.. content, .. objectIdLength == 20 ? SHA1.HashData(content) : SHA256.HashData(content)];
     }
 
     private static void WriteUInt32(List<byte> bytes, uint value)
@@ -760,7 +761,7 @@ public class GitWorkingTreeTests
         }
 
         var content = bytes.ToArray();
-        return content.Concat(SHA1.HashData(content)).ToArray();
+        return [.. content, .. SHA1.HashData(content)];
     }
 
     private sealed class MemoryFileSystem : IGitFileSystem

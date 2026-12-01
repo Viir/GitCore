@@ -82,7 +82,7 @@ public sealed class GitIgnoreFile
     private GitIgnoreFile(string content, List<Rule> rules)
     {
         Content = content;
-        Rules = new ReadOnlyCollection<Rule>(rules.ToArray());
+        Rules = new ReadOnlyCollection<Rule>([.. rules]);
     }
 
     /// <summary>
@@ -314,7 +314,7 @@ public sealed class GitIgnoreFile
             }
         }
 
-        return tokens.ToArray();
+        return [.. tokens];
     }
 
     private static bool Match(Token[] tokens, ReadOnlySpan<byte> path, bool ignoreCase)
@@ -481,7 +481,7 @@ public sealed class GitIgnoreFile
             if (pattern[cursor] is (byte)']' && elements.Count > 0)
             {
                 index = cursor;
-                return new CharacterClass(negated, elements.ToArray());
+                return new CharacterClass(negated, [.. elements]);
             }
 
             if (!ReadClassElement(pattern, ref cursor, out var element))

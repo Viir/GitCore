@@ -93,7 +93,10 @@ public class ParseCommitTests
 
         // Verify timestamp components
         commit.Author.Timestamp.Date.Should().Be(new DateTime(2025, 10, 27), "Author date component should match");
-        commit.Committer.Timestamp.Date.Should().Be(new DateTime(2025, 10, 27), "Committer date component should match");
+
+        commit.Committer.Timestamp.Date.Should().Be(
+            new DateTime(2025, 10, 27),
+            "Committer date component should match");
 
         // Verify parent hashes
         commit.ParentHashes.Should().BeEmpty("This is an initial commit with no parents");

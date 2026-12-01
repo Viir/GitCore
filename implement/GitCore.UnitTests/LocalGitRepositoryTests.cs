@@ -62,7 +62,7 @@ public class LocalGitRepositoryTests
     }
 
     [Fact]
-    public void Resolves_ofs_and_cross_pack_ref_deltas_through_random_access()
+    public async Task Resolves_ofs_and_cross_pack_ref_deltas_through_random_access()
     {
         using var temporary = new TemporaryRepository();
         var baseContent = "hello"u8.ToArray();
@@ -94,6 +94,35 @@ public class LocalGitRepositoryTests
 
         repository.GetRequiredObject(firstResultId).Data.ToArray().Should().Equal(firstResult);
         repository.GetRequiredObject(secondResultId).Data.ToArray().Should().Equal(secondResult);
+
+        var uniqueLooseId =
+            WriteLooseObject(temporary.ObjectsDirectory, PackFile.ObjectType.Blob, "loose blob"u8.ToArray());
+
+        var diagnostics = new List<GitDiagnosticEvent>();
+
+        using var metadataRepository =
+            LocalGitRepository.Open(
+                temporary.Path,
+                new LocalRepositoryOptions
+                {
+                    MaximumMaterializedObjectSize = 0,
+                    Diagnostics = diagnostics.Add
+                });
+
+        foreach (var (id, size) in new[]
+        {
+            (baseId, baseContent.Length),
+            (firstResultId, firstResult.Length),
+            (secondResultId, secondResult.Length),
+            (uniqueLooseId, "loose blob"u8.Length)
+        })
+        {
+            var info = await metadataRepository.LookupObjectInfoAsync(id);
+            info.Status.Should().Be(GitObjectLookupStatus.Found);
+            info.Value.Should().Be(new GitObjectInfo(PackFile.ObjectType.Blob, size));
+        }
+
+        diagnostics.Should().NotContain(diagnostic => diagnostic.Kind == GitDiagnosticEventKind.ObjectDecompressed);
     }
 
     [Fact]
@@ -112,6 +141,12 @@ public class LocalGitRepositoryTests
             [refDelta],
             [(resultId, 12)]);
 
+        File.WriteAllText(
+            Path.Combine(temporary.Path, "config"),
+            "[remote \"origin\"]\n\tpromisor = true\n");
+
+        var providerCalls = 0;
+
         using var repository =
             LocalGitRepository.Open(
                 temporary.Path,
@@ -121,6 +156,7 @@ public class LocalGitRepositoryTests
                     MissingObjectProvider =
                     async (request, cancellationToken) =>
                     {
+                        providerCalls++;
                         await Task.Yield();
                         cancellationToken.ThrowIfCancellationRequested();
 
@@ -133,10 +169,120 @@ public class LocalGitRepositoryTests
                     }
                 });
 
+        var info = await repository.LookupObjectInfoAsync(resultId);
+        info.Status.Should().Be(GitObjectLookupStatus.MissingPromised);
+        info.Value.Should().Be(new GitObjectInfo(null, resultContent.Length));
+        info.Error!.ObjectId.Should().Be(baseId);
+
+        var tree = await repository.ReadTreeAsync(resultId);
+        tree.Status.Should().Be(GitObjectLookupStatus.MissingPromised);
+        tree.Value.Should().BeNull();
+        tree.Error!.ObjectId.Should().Be(baseId);
+
+        var path = await repository.LookupTreeEntryAsync(resultId, ["file"u8.ToArray()]);
+        path.Status.Should().Be(GitTreePathStatus.Blocked);
+        path.BlockedTreeId.Should().Be(resultId);
+        path.Error!.ObjectId.Should().Be(baseId);
+        providerCalls.Should().Be(0);
+
         var result = await repository.GetObjectAsync(resultId);
 
         result.Should().NotBeNull();
         result!.Data.ToArray().Should().Equal(resultContent);
+    }
+
+    [Fact]
+    public async Task Reads_commit_metadata_even_when_its_tree_and_parents_are_missing()
+    {
+        using var temporary = new TemporaryRepository();
+        var treeId = new string('a', 40);
+        var firstParent = new string('b', 40);
+        var secondParent = new string('c', 40);
+
+        var commitId =
+            WriteLooseObject(
+                temporary.ObjectsDirectory,
+                PackFile.ObjectType.Commit,
+                Encoding.ASCII.GetBytes(
+                    $"tree {treeId}\nparent {firstParent}\nparent {secondParent}\n" +
+                    "author Test <test@example.com> 0 +0530\n" +
+                    "committer Test <test@example.com> 42 -0330\n\nTest\n"));
+
+        using var repository = LocalGitRepository.Open(temporary.Path);
+        repository.ReadShallowCommitIds().Should().BeEmpty();
+        File.WriteAllText(Path.Combine(temporary.Path, "shallow"), $"{commitId}\n");
+        repository.ReadShallowCommitIds().Should().ContainSingle().Which.Should().Be(commitId);
+
+        var commit = await repository.ReadCommitAsync(commitId);
+        commit.Status.Should().Be(GitObjectLookupStatus.Found);
+        commit.Value!.TreeHash.Should().Be(treeId);
+        commit.Value.ParentHashes.Should().Equal(firstParent, secondParent);
+        commit.Value.Author.Timestamp.Offset.Should().Be(TimeSpan.FromMinutes(330));
+        commit.Value.Committer.Timestamp.Offset.Should().Be(TimeSpan.FromMinutes(-210));
+        commit.Value.Committer.Timestamp.ToUnixTimeSeconds().Should().Be(42);
+
+        var missingTree = await repository.ReadTreeAsync(treeId);
+        missingTree.Status.Should().Be(GitObjectLookupStatus.Missing);
+        missingTree.Error!.ObjectId.Should().Be(treeId);
+        var missingCommit = await repository.ReadCommitAsync(firstParent);
+        missingCommit.Status.Should().Be(GitObjectLookupStatus.Missing);
+        missingCommit.Error!.ObjectId.Should().Be(firstParent);
+    }
+
+    [Fact]
+    public async Task Resolves_paths_by_raw_name_and_returns_progress_at_missing_trees()
+    {
+        using var temporary = new TemporaryRepository();
+        var missingBlobId = new string('a', 40);
+        var missingGitLinkId = new string('b', 40);
+        var subtree = EncodeTree(("100644", "a", missingBlobId), ("100644", "b", missingBlobId));
+        subtree[7] = 0xfe; // Two distinct names that decode to the same replacement character.
+        subtree[36] = 0xff;
+        var subtreeId = ComputeObjectId(PackFile.ObjectType.Tree, subtree);
+
+        var rootId =
+            WriteLooseObject(
+                temporary.ObjectsDirectory,
+                PackFile.ObjectType.Tree,
+                EncodeTree(("40000", "dir", subtreeId), ("160000", "module", missingGitLinkId)));
+
+        ReadOnlyMemory<byte> dir = "dir"u8.ToArray();
+        ReadOnlyMemory<byte> rawName = new byte[] { 0xff };
+
+        using (var repository = LocalGitRepository.Open(temporary.Path))
+        {
+            var root = await repository.ReadTreeAsync(rootId);
+            root.Status.Should().Be(GitObjectLookupStatus.Found);
+            root.Value!.Entries.Select(entry => entry.ObjectId).Should().Equal(subtreeId, missingGitLinkId);
+            root.Value.Entries[1].IsGitLink.Should().BeTrue();
+
+            var entry = await repository.LookupTreeEntryAsync(rootId, [dir]);
+            entry.Status.Should().Be(GitTreePathStatus.Found);
+            entry.LastEntry!.ObjectId.Should().Be(subtreeId);
+
+            var blocked = await repository.LookupTreeEntryAsync(rootId, [dir, rawName]);
+            blocked.Status.Should().Be(GitTreePathStatus.Blocked);
+            blocked.MatchedComponents.Should().Be(1);
+            blocked.LastEntry!.Name.Should().Be("dir");
+            blocked.BlockedTreeId.Should().Be(subtreeId);
+            blocked.Error!.ObjectId.Should().Be(subtreeId);
+
+            var absent = await repository.LookupTreeEntryAsync(rootId, ["absent"u8.ToArray()]);
+            absent.Status.Should().Be(GitTreePathStatus.NotFound);
+            absent.Error.Should().BeNull();
+            var notDirectory = await repository.LookupTreeEntryAsync(rootId, ["module"u8.ToArray(), rawName]);
+            notDirectory.Status.Should().Be(GitTreePathStatus.NotFound);
+            notDirectory.LastEntry!.IsGitLink.Should().BeTrue();
+        }
+
+        WriteLooseObject(temporary.ObjectsDirectory, PackFile.ObjectType.Tree, subtree);
+
+        using var reopened = LocalGitRepository.Open(temporary.Path);
+        var found = await reopened.LookupTreeEntryAsync(subtreeId, [rawName]);
+        found.Status.Should().Be(GitTreePathStatus.Found);
+        found.LastEntry!.NameBytes.Should().Equal((byte)0xff);
+        found.LastEntry.ObjectId.Should().Be(missingBlobId);
+        (await reopened.LookupObjectInfoAsync(missingBlobId)).Status.Should().Be(GitObjectLookupStatus.Missing);
     }
 
     [Fact]

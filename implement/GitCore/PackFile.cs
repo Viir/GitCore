@@ -6,28 +6,50 @@ using System.Linq;
 
 namespace GitCore;
 
+/// <summary>Parses Git pack files and reconstructs deltified objects.</summary>
 public static class PackFile
 {
+    /// <summary>Identifies a Git object type or an on-disk delta representation.</summary>
     public enum ObjectType
     {
+        /// <summary>A commit object.</summary>
         Commit = 1,
+
+        /// <summary>A tree object.</summary>
         Tree = 2,
+
+        /// <summary>A blob object.</summary>
         Blob = 3,
+
+        /// <summary>An annotated tag object.</summary>
         Tag = 4,
+
+        /// <summary>A delta that identifies its base by pack offset.</summary>
         OfsDelta = 6,
+
+        /// <summary>A delta that identifies its base by object ID.</summary>
         RefDelta = 7
     }
 
+    /// <summary>Contains the version and entry count from a pack header.</summary>
+    /// <param name="Version">The pack format version.</param>
+    /// <param name="ObjectCount">The number of entries declared by the header.</param>
     public record PackFileHeader(
         uint Version,
         uint ObjectCount);
 
+    /// <summary>Contains the resolved type, payload and identity of a packed object.</summary>
+    /// <param name="Type">The resolved type, not a delta representation.</param>
+    /// <param name="Size">The logical payload length in bytes.</param>
+    /// <param name="Data">The decompressed and, if necessary, reconstructed payload.</param>
+    /// <param name="SHA1base16">The hexadecimal SHA-1 object identifier.</param>
     public record PackObject(
         ObjectType Type,
         long Size,
         ReadOnlyMemory<byte> Data,
         string SHA1base16);
 
+    /// <summary>Reads the header of a pack file.</summary>
     public static PackFileHeader ParsePackFileHeader(ReadOnlyMemory<byte> packFileData)
     {
         if (packFileData.Length < 12)
@@ -52,6 +74,7 @@ public static class PackFile
         return new PackFileHeader(version, objectCount);
     }
 
+    /// <summary>Returns the stored trailing SHA-1 checksum without verifying it.</summary>
     public static ReadOnlyMemory<byte> GetPackFileChecksum(ReadOnlyMemory<byte> packFileData)
     {
         if (packFileData.Length < 20)
@@ -63,6 +86,7 @@ public static class PackFile
         return packFileData[^20..];
     }
 
+    /// <summary>Checks the stored trailing checksum against the SHA-1 of the preceding bytes.</summary>
     public static bool VerifyPackFileChecksum(ReadOnlyMemory<byte> packFileData)
     {
         if (packFileData.Length < 20)
@@ -108,7 +132,7 @@ public static class PackFile
         var offset = 12; // Start after pack header
 
         // Helper to calculate SHA1 of an object with reduced allocations
-        string CalculateObjectSHA1(ObjectType objectType, byte[] data)
+        static string CalculateObjectSHA1(ObjectType objectType, byte[] data)
         {
             var typeString = objectType.ToString().ToLower();
             var headerString = $"{typeString} {data.Length}\0";
@@ -192,7 +216,8 @@ public static class PackFile
                 // Find base object by SHA1 using O(1) lookup
                 if (!objectsBySHA1.TryGetValue(baseSHA1, out var baseObj))
                 {
-                    throw new InvalidOperationException($"Base object {baseSHA1} not found for RefDelta at {startOffset}");
+                    throw new InvalidOperationException(
+                        $"Base object {baseSHA1} not found for RefDelta at {startOffset}");
                 }
 
                 // Decompress delta data
@@ -238,6 +263,7 @@ public static class PackFile
         return objects;
     }
 
+    /// <summary>Reads and reconstructs all objects described by a pack index.</summary>
     public static IReadOnlyList<PackObject> ParseAllObjects(
         ReadOnlyMemory<byte> packFileData,
         IReadOnlyList<PackIndex.IndexEntry> indexEntries)
@@ -560,7 +586,9 @@ public static class PackFile
         }
         catch (Exception ex)
         {
-            throw new InvalidOperationException($"Could not decompress object at offset {startOffset}: {ex.Message}", ex);
+            throw new InvalidOperationException(
+                $"Could not decompress object at offset {startOffset}: {ex.Message}",
+                ex);
         }
         finally
         {
@@ -568,6 +596,7 @@ public static class PackFile
         }
     }
 
+    /// <summary>Inflates zlib data into a buffer of the supplied expected size.</summary>
     public static byte[] DecompressZlib(ReadOnlySpan<byte> compressedData, int expectedSize)
     {
         using var inputStream = new System.IO.MemoryStream(compressedData.ToArray());
@@ -579,6 +608,7 @@ public static class PackFile
         return result;
     }
 
+    /// <summary>Indexes resolved pack objects by hexadecimal SHA-1 identifier.</summary>
     public static IReadOnlyDictionary<string, PackObject> GetObjectsBySHA1(IReadOnlyList<PackObject> objects)
     {
         return objects.ToDictionary(obj => obj.SHA1base16, obj => obj);

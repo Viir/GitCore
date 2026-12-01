@@ -114,7 +114,9 @@ public class ParsePackFileTests
         var result = PackIndex.GeneratePackIndexV2(packFileData);
 
         // Verify the generated idx file matches the expected one
-        result.IndexData.Length.Should().Be(expectedIdxFileData.Length, "Generated .idx file should have the same size");
+        result.IndexData.Length.Should().Be(
+            expectedIdxFileData.Length,
+            "Generated .idx file should have the same size");
 
         result.IndexData.Span.SequenceEqual(expectedIdxFileData.Span).Should().BeTrue(
             "Generated .idx file should match expected content");

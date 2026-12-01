@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Linq;
 using System.Text;
@@ -104,7 +105,7 @@ public static partial class GitObjects
         return
             new CommitObject(
                 treeHash,
-                parentHashes,
+                parentHashes.AsReadOnly(),
                 author,
                 committer,
                 message);
@@ -136,16 +137,16 @@ public static partial class GitObjects
 
         // Parse timezone offset
         var timezoneHours =
-            int.Parse(timezoneStr.AsSpan(0, 3), CultureInfo.InvariantCulture);
+            int.Parse(timezoneStr.AsSpan(1, 2), CultureInfo.InvariantCulture);
 
         var timezoneMinutes =
             int.Parse(timezoneStr.AsSpan(3, 2), CultureInfo.InvariantCulture);
 
         var timezoneOffset =
-            new TimeSpan(timezoneHours, timezoneMinutes, 0);
+            TimeSpan.FromMinutes((timezoneHours * 60 + timezoneMinutes) * (timezoneStr[0] == '-' ? -1 : 1));
 
         // Apply timezone offset
-        var dateTimeWithOffset = new DateTimeOffset(dateTime.DateTime, timezoneOffset);
+        var dateTimeWithOffset = dateTime.ToOffset(timezoneOffset);
 
         return new CommitSignature(name, email, dateTimeWithOffset);
     }
@@ -161,37 +162,53 @@ public static partial class GitObjects
 
         while (offset < span.Length)
         {
-            // Read mode (e.g., "100644")
-            var modeEnd = offset;
-
-            while (modeEnd < span.Length && span[modeEnd] is not 32)
-            {
-                modeEnd++;
-            }
-
-            var mode = Encoding.UTF8.GetString(span[offset..modeEnd]);
-            offset = modeEnd + 1; // Skip space
-
-            // Read name
-            var nameEnd = offset;
-
-            while (nameEnd < span.Length && span[nameEnd] is not 0)
-            {
-                nameEnd++;
-            }
-
-            var name = Encoding.UTF8.GetString(span[offset..nameEnd]);
-            offset = nameEnd + 1; // Skip null byte
-
-            // Read hash (20 bytes for SHA-1, but we support future hash algorithms)
-            var hashBytes = span.Slice(offset, 20);
-            var hashBase16 = Convert.ToHexStringLower(hashBytes);
-            offset += 20;
-
-            entries.Add(new TreeEntry(mode, name, hashBase16));
+            ReadTreeEntry(span, ref offset, out var mode, out var name, out var objectId);
+            entries.Add(new TreeEntry(mode, Encoding.UTF8.GetString(name), objectId));
         }
 
         return new TreeObject(entries);
+    }
+
+    /// <summary>Parses immediate tree entries while preserving their original filename bytes.</summary>
+    public static GitTree ParseTreeWithRawNames(ReadOnlyMemory<byte> data)
+    {
+        var entries = ImmutableArray.CreateBuilder<GitTreeEntry>();
+        var span = data.Span;
+        var offset = 0;
+
+        while (offset < span.Length)
+        {
+            ReadTreeEntry(span, ref offset, out var mode, out var name, out var objectId);
+            entries.Add(new GitTreeEntry(mode, ImmutableArray.Create(name), objectId));
+        }
+
+        return new GitTree(entries.ToImmutable());
+    }
+
+    private static void ReadTreeEntry(
+        ReadOnlySpan<byte> data,
+        ref int offset,
+        out string mode,
+        out ReadOnlySpan<byte> name,
+        out string objectId)
+    {
+        var remaining = data[offset..];
+        var modeEnd = remaining.IndexOf((byte)' ');
+
+        if (modeEnd <= 0)
+            throw new System.IO.InvalidDataException("A tree entry is missing its mode.");
+
+        mode = Encoding.UTF8.GetString(remaining[..modeEnd]);
+        remaining = remaining[(modeEnd + 1)..];
+        var nameEnd = remaining.IndexOf((byte)0);
+        const int ObjectIdLength = 20;
+
+        if (nameEnd <= 0 || remaining.Length - nameEnd - 1 < ObjectIdLength)
+            throw new System.IO.InvalidDataException("A tree entry is missing its name or object identifier.");
+
+        name = remaining[..nameEnd];
+        objectId = Convert.ToHexStringLower(remaining.Slice(nameEnd + 1, ObjectIdLength));
+        offset += modeEnd + 1 + nameEnd + 1 + ObjectIdLength;
     }
 
     /// <summary>

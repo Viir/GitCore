@@ -111,6 +111,26 @@ credentials, cancellation, and persistence. Storage and limit failures use typed
 as `GitObjectNotFoundException`, `InvalidPackIndexException`, `InvalidPackObjectException`,
 `GitObjectSizeLimitException`, and `GitResourceLimitException`; each exposes a `GitErrorContext`.
 
+### Inspect commits, trees, and object sizes offline
+
+The inspection APIs never call the missing-object provider:
+
+| API | Reads |
+| --- | --- |
+| `LookupObjectInfoAsync(objectId)` | Type and logical byte length without materializing the payload. A delta with an unavailable base still reports its declared result length. |
+| `ReadCommitAsync(commitId)` | Commit metadata, ordered parent IDs, and the root tree ID, without opening any of those references. |
+| `ReadTreeAsync(treeId)` | Immediate entries, including gitlinks and subtrees, without loading their targets. `NameBytes` preserves the filename exactly; `Name` is for display. |
+| `LookupTreeEntryAsync(treeId, path)` | A path of raw filename components relative to a tree, for example `["src"u8.ToArray()]`. A blocked lookup returns the matched prefix length and the next tree ID. The final entry's target is never opened. |
+| `ReadShallowCommitIds()` | Shallow boundaries, separate from the parent IDs actually recorded in a commit. |
+
+Object reads distinguish `Missing` and `MissingPromised` and identify the unavailable object in
+`Error`. A blocked path is distinct from an absent path. If objects have been added to disk
+since opening the repository, reopen it to refresh the object index before resuming.
+
+For size analysis, walk tree entries and cache blob sizes by object ID. Walk each path even
+when two paths share a subtree ID. These sizes describe logical Git payloads, not pack or
+checkout disk usage.
+
 ### Select working-tree files for formatting
 
 Use `GitWorkingTree` when processing files on disk rather than committed tree contents:

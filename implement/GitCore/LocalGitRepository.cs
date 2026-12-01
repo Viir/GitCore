@@ -17,7 +17,7 @@ namespace GitCore;
 /// <summary>
 /// Provides bounded, indexed, random-access reads from a local Git object database.
 /// </summary>
-public sealed class LocalGitRepository : IGitObjectDatabase
+public sealed partial class LocalGitRepository : IGitObjectDatabase
 {
     private readonly LocalRepositoryOptions _options;
 
@@ -932,7 +932,9 @@ public sealed class LocalGitRepository : IGitObjectDatabase
                     throw new InvalidOperationException("Unsupported local object location.")
                 };
 
-            AddToCache(gitObject);
+            if (gitObject is not null)
+                AddToCache(gitObject);
+
             return gitObject;
         }
         finally
@@ -941,66 +943,20 @@ public sealed class LocalGitRepository : IGitObjectDatabase
         }
     }
 
-    private GitObject ReadLooseObject(
+    private GitObject? ReadLooseObject(
         string objectId,
         LooseObjectLocation location,
         CancellationToken cancellationToken)
     {
         try
         {
-            using var input =
-                new FileStream(
-                    location.Path,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete,
-                    bufferSize: 4_096,
-                    FileOptions.SequentialScan);
+            using var input = OpenLooseObject(location);
+
+            if (input is null)
+                return null;
 
             using var zlib = new ZLibStream(input, CompressionMode.Decompress);
-            var headerBytes = new List<byte>(64);
-
-            while (headerBytes.Count < 1_024)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var value = zlib.ReadByte();
-
-                if (value < 0)
-                    throw new InvalidDataException("The loose-object header is truncated.");
-
-                if (value is 0)
-                    break;
-
-                headerBytes.Add((byte)value);
-            }
-
-            if (headerBytes.Count >= 1_024)
-                throw new InvalidDataException("The loose-object header exceeds 1,024 bytes.");
-
-            var header = Encoding.ASCII.GetString([.. headerBytes]);
-            var separator = header.IndexOf(' ');
-
-            if (separator <= 0 ||
-                !long.TryParse(
-                    header.AsSpan(separator + 1),
-                    System.Globalization.NumberStyles.None,
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    out var declaredSize))
-            {
-                throw new InvalidDataException($"Invalid loose-object header '{header}'.");
-            }
-
-            var type =
-                header[..separator] switch
-                {
-                    "commit" => PackFile.ObjectType.Commit,
-                    "tree" => PackFile.ObjectType.Tree,
-                    "blob" => PackFile.ObjectType.Blob,
-                    "tag" => PackFile.ObjectType.Tag,
-
-                    var typeName =>
-                    throw new InvalidDataException($"Unsupported loose-object type '{typeName}'.")
-                };
+            var (type, declaredSize) = ReadLooseObjectHeader(zlib, cancellationToken);
 
             EnsureMaterializable(
                 declaredSize,
@@ -1049,6 +1005,161 @@ public sealed class LocalGitRepository : IGitObjectDatabase
         }
     }
 
+    private static FileStream? OpenLooseObject(LooseObjectLocation location)
+    {
+        try
+        {
+            return
+                new FileStream(
+                    location.Path,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    bufferSize: 4_096,
+                    FileOptions.SequentialScan);
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private static (PackFile.ObjectType Type, long Size) ReadLooseObjectHeader(
+        Stream stream,
+        CancellationToken cancellationToken)
+    {
+        Span<byte> headerBytes = stackalloc byte[1_024];
+        var length = 0;
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var value = ReadRequiredByte(stream);
+
+            if (value is 0)
+                break;
+
+            if (length == headerBytes.Length - 1)
+                throw new InvalidDataException("The loose-object header exceeds 1,024 bytes.");
+
+            headerBytes[length++] = value;
+        }
+
+        var header = Encoding.ASCII.GetString(headerBytes[..length]);
+        var separator = header.IndexOf(' ');
+
+        if (separator <= 0 ||
+            !long.TryParse(
+                header.AsSpan(separator + 1),
+                System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var size))
+        {
+            throw new InvalidDataException($"Invalid loose-object header '{header}'.");
+        }
+
+        var type =
+            header[..separator] switch
+            {
+                "commit" => PackFile.ObjectType.Commit,
+                "tree" => PackFile.ObjectType.Tree,
+                "blob" => PackFile.ObjectType.Blob,
+                "tag" => PackFile.ObjectType.Tag,
+
+                var name =>
+                throw new InvalidDataException($"Unsupported loose-object type '{name}'.")
+            };
+
+        return (type, size);
+    }
+
+    private RandomAccessRegionStream OpenPackRegion(PackInfo pack, PackIndex.IndexEntry entry, string operation)
+    {
+        if (!pack.RegionEnds.TryGetValue(entry.Offset, out var regionEnd))
+        {
+            throw new InvalidPackObjectException(
+                $"No indexed region exists for offset {entry.Offset} in {pack.Path}.",
+                PackErrorContext(pack, entry, operation));
+        }
+
+        return
+            new RandomAccessRegionStream(
+                pack.Stream.SafeFileHandle,
+                entry.Offset,
+                regionEnd - entry.Offset,
+                bytes =>
+                Report(
+                    new GitDiagnosticEvent(
+                        GitDiagnosticEventKind.BytesRead,
+                        RepositoryPath,
+                        operation,
+                        entry.SHA1base16,
+                        pack.Path,
+                        pack.IndexPath,
+                        pack.Length,
+                        entry.Offset,
+                        bytes)));
+    }
+
+    private static (PackFile.ObjectType Type, long Size) ReadPackObjectHeader(Stream region)
+    {
+        var current = ReadRequiredByte(region);
+        var type = (PackFile.ObjectType)((current >> 4) & 0x07);
+        long size = current & 0x0F;
+
+        for (var shift = 4; (current & 0x80) is not 0; shift += 7)
+        {
+            current = ReadRequiredByte(region);
+            var bits = current & 0x7F;
+
+            if (shift > 60 || bits > (long.MaxValue >> shift))
+                throw new InvalidDataException("Packed object size encoding overflows Int64.");
+
+            size |= (long)bits << shift;
+        }
+
+        if (type is not (PackFile.ObjectType.Commit or PackFile.ObjectType.Tree or PackFile.ObjectType.Blob or
+                         PackFile.ObjectType.Tag or PackFile.ObjectType.OfsDelta or PackFile.ObjectType.RefDelta))
+        {
+            throw new InvalidDataException($"Unsupported packed object type value {(int)type}.");
+        }
+
+        return (type, size);
+    }
+
+    private static PackIndex.IndexEntry ReadOfsDeltaBase(Stream region, PackInfo pack, long startOffset)
+    {
+        var current = ReadRequiredByte(region);
+        long distance = current & 0x7F;
+
+        while ((current & 0x80) is not 0)
+        {
+            current = ReadRequiredByte(region);
+            distance = checked((distance + 1) * 128 + (current & 0x7F));
+        }
+
+        var baseOffset = startOffset - distance;
+
+        if (distance == 0 || baseOffset < 12 || !pack.EntriesByOffset.TryGetValue(baseOffset, out var baseEntry))
+        {
+            throw new InvalidDataException(
+                $"OFS_DELTA at {startOffset} references invalid base offset {baseOffset}.");
+        }
+
+        return baseEntry;
+    }
+
+    private static string ReadRefDeltaBase(Stream region, CancellationToken cancellationToken)
+    {
+        Span<byte> baseIdBytes = stackalloc byte[20];
+        ReadExactly(region, baseIdBytes, cancellationToken);
+        return Convert.ToHexStringLower(baseIdBytes);
+    }
+
     private GitObject ReadPackedObject(
         PackInfo pack,
         PackIndex.IndexEntry entry,
@@ -1067,47 +1178,8 @@ public sealed class LocalGitRepository : IGitObjectDatabase
 
         try
         {
-            if (!pack.RegionEnds.TryGetValue(entry.Offset, out var regionEnd))
-            {
-                throw new InvalidPackObjectException(
-                    $"No indexed region exists for offset {entry.Offset} in {pack.Path}.",
-                    PackErrorContext(pack, entry, "ReadPackedObject"));
-            }
-
-            using var region =
-                new RandomAccessRegionStream(
-                    pack.Stream.SafeFileHandle,
-                    entry.Offset,
-                    regionEnd - entry.Offset,
-                    bytes =>
-                    Report(
-                        new GitDiagnosticEvent(
-                            GitDiagnosticEventKind.BytesRead,
-                            RepositoryPath,
-                            "ReadPackedObject",
-                            entry.SHA1base16,
-                            pack.Path,
-                            pack.IndexPath,
-                            pack.Length,
-                            entry.Offset,
-                            bytes)));
-
-            var startOffset = entry.Offset;
-            var first = ReadRequiredByte(region);
-            var objectType = (PackFile.ObjectType)((first >> 4) & 0x07);
-            long declaredSize = first & 0x0F;
-            var shift = 4;
-            var current = first;
-
-            while ((current & 0x80) is not 0)
-            {
-                if (shift > 60)
-                    throw new InvalidDataException("Packed object size encoding overflows Int64.");
-
-                current = ReadRequiredByte(region);
-                declaredSize |= (long)(current & 0x7F) << shift;
-                shift += 7;
-            }
+            using var region = OpenPackRegion(pack, entry, "ReadPackedObject");
+            var (objectType, declaredSize) = ReadPackObjectHeader(region);
 
             EnsureMaterializable(
                 declaredSize,
@@ -1124,23 +1196,7 @@ public sealed class LocalGitRepository : IGitObjectDatabase
             if (objectType is PackFile.ObjectType.OfsDelta)
             {
                 EnsureDeltaDepth(deltaDepth + 1, pack, entry);
-                long negativeOffset = ReadRequiredByte(region);
-                current = checked((byte)negativeOffset);
-                negativeOffset &= 0x7F;
-
-                while ((current & 0x80) is not 0)
-                {
-                    current = ReadRequiredByte(region);
-                    negativeOffset = checked(((negativeOffset + 1) << 7) | (long)(current & 0x7F));
-                }
-
-                var baseOffset = checked(startOffset - negativeOffset);
-
-                if (baseOffset < 12 || !pack.EntriesByOffset.TryGetValue(baseOffset, out var baseEntry))
-                {
-                    throw new InvalidDataException(
-                        $"OFS_DELTA at {startOffset} references non-indexed base offset {baseOffset}.");
-                }
+                var baseEntry = ReadOfsDeltaBase(region, pack, entry.Offset);
 
                 var baseObject =
                     ReadPackedObject(
@@ -1157,9 +1213,7 @@ public sealed class LocalGitRepository : IGitObjectDatabase
             else if (objectType is PackFile.ObjectType.RefDelta)
             {
                 EnsureDeltaDepth(deltaDepth + 1, pack, entry);
-                Span<byte> baseIdBytes = stackalloc byte[20];
-                ReadExactly(region, baseIdBytes, cancellationToken);
-                var baseObjectId = Convert.ToHexStringLower(baseIdBytes);
+                var baseObjectId = ReadRefDeltaBase(region, cancellationToken);
 
                 var baseObject =
                     ResolveLocalObject(
@@ -1175,18 +1229,10 @@ public sealed class LocalGitRepository : IGitObjectDatabase
                 resolvedData = ApplyDelta(baseObject.Data.Span, deltaData, pack, entry);
                 resolvedType = baseObject.Type;
             }
-            else if (objectType is
-                PackFile.ObjectType.Commit or
-                PackFile.ObjectType.Tree or
-                PackFile.ObjectType.Blob or
-                PackFile.ObjectType.Tag)
+            else
             {
                 resolvedData = DecompressRegion(region, declaredSize, cancellationToken);
                 resolvedType = objectType;
-            }
-            else
-            {
-                throw new InvalidDataException($"Unsupported packed object type value {(int)objectType}.");
             }
 
             var gitObject =

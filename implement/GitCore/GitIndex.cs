@@ -52,7 +52,7 @@ public sealed class GitIndex
         pathsIgnoringCase =
             new HashSet<string>(entries.Select(entry => entry.Path), GitPathComparison.IgnoreCaseComparer);
 
-        sparseDirectoryPaths = entries.Where(entry => entry.IsSparseDirectory).Select(entry => entry.Path).ToArray();
+        sparseDirectoryPaths = [.. entries.Where(entry => entry.IsSparseDirectory).Select(entry => entry.Path)];
     }
 
     /// <summary>
