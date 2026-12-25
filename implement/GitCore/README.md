@@ -394,7 +394,9 @@ and missing parent objects are separate from a root commit's empty parent list.
 including trailing newlines, without changing `ReadCommitAsync`'s normalized
 message.
 
-To load files from a specific subdirectory at a known commit:
+The `LoadFromUrl` conveniences project a snapshot into the legacy dictionary of
+regular and executable files. Use the snapshot API when modes, links, or empty
+trees matter. To load files from a specific subdirectory at a known commit:
 
 ```csharp
 var subdirectoryContents =

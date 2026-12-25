@@ -21,6 +21,61 @@ public class GitRemoteClientTests
     private static readonly Uri s_repositoryUri = new("https://example.com/repo.git");
 
     [Fact]
+    public async Task Legacy_tree_projection_keeps_blob_callbacks_and_does_not_flatten_links()
+    {
+        var cached = new FixtureObject(PackFile.ObjectType.Blob, "cached"u8.ToArray());
+        var loaded = new FixtureObject(PackFile.ObjectType.Blob, "loaded"u8.ToArray());
+        var link = new FixtureObject(PackFile.ObjectType.Blob, "cached.txt"u8.ToArray());
+
+        var tree =
+            new FixtureObject(
+                PackFile.ObjectType.Tree,
+                [
+                .. Entry("100644", "cached.txt", cached),
+                .. Entry("120000", "link", link),
+                .. Entry("100755", "run", loaded)
+                ]);
+
+        var pin = Commit(tree, "tip");
+
+        var server =
+            new SmartServer(
+                pin,
+                "filter shallow side-band-64k",
+                wants =>
+                {
+                    if (wants.Contains("filter blob:none", StringComparison.Ordinal))
+                        return PackResponse(true, [pin, tree]);
+
+                    wants.Should().Contain(loaded.Id).And.NotContain(cached.Id).And.NotContain(link.Id);
+                    return PackResponse(true, [loaded]);
+                });
+
+        using var http = new HttpClient(server);
+        var lookedUp = new List<string>();
+        var reported = new List<string>();
+
+        var contents =
+            await LoadFromUrl.LoadSubdirectoryContentsFromGitUrlAsync(
+                s_repositoryUri.AbsoluteUri,
+                pin.Id,
+                [],
+                http,
+                id =>
+                {
+                    lookedUp.Add(id);
+                    return id == cached.Id ? cached.Data.AsMemory() : (ReadOnlyMemory<byte>?)null;
+                },
+                (id, _) => reported.Add(id));
+
+        contents.Keys.Select(path => path.Single()).Should().BeEquivalentTo(["cached.txt", "run"]);
+        contents[["cached.txt"]].ToArray().Should().Equal(cached.Data);
+        contents[["run"]].ToArray().Should().Equal(loaded.Data);
+        lookedUp.Should().BeEquivalentTo([cached.Id, loaded.Id]);
+        reported.Should().Equal(loaded.Id);
+    }
+
+    [Fact]
     public async Task FetchSelection_preserves_tree_shape_and_modes_and_does_not_fetch_pruned_entries_or_gitlinks()
     {
         var executable = new FixtureObject(PackFile.ObjectType.Blob, "execute"u8.ToArray());

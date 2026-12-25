@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Net.Http;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace GitCore;
@@ -24,37 +26,16 @@ public class LoadFromUrl
         string url,
         HttpClient? httpClient = null)
     {
-        // Parse the URL to extract repository information and commit SHA or branch
-        var parsed = GitSmartHttp.ParseTreeUrl(url);
+        var source = GitSourceRequest.ParseBrowseUrl(url);
 
-        // Determine if it's a commit SHA or branch name
-        string commitSha;
-
-        if (IsLikelyCommitSha(parsed.CommitShaOrBranch))
+        if (source.Kind is not GitSourceKind.Tree)
         {
-            commitSha = parsed.CommitShaOrBranch;
-        }
-        else
-        {
-            // It's a branch name, resolve it to a commit SHA
-            commitSha =
-                await GitSmartHttp.FetchBranchCommitShaAsync(
-                    parsed.BaseUrl,
-                    parsed.Owner,
-                    parsed.Repo,
-                    parsed.CommitShaOrBranch,
-                    httpClient);
+            throw new ArgumentException(
+                "Expected a repository or tree URL. Use GitRemoteClient to read a blob.",
+                nameof(url));
         }
 
-        // Load only the subdirectory contents
-        var gitUrl = $"{parsed.BaseUrl}/{parsed.Owner}/{parsed.Repo}.git";
-
-        return
-            await LoadSubdirectoryContentsFromGitUrlAsync(
-                gitUrl,
-                commitSha,
-                parsed.SubdirectoryPath ?? [],
-                httpClient);
+        return await LoadTreeProjectionAsync(source, httpClient, null, null).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -79,11 +60,7 @@ public class LoadFromUrl
         string commitSha,
         HttpClient? httpClient = null)
     {
-        // Fetch the pack file containing the commit and its tree
-        var packFileData =
-            await GitSmartHttp.FetchPackFileAsync(gitUrl, commitSha, httpClient);
-
-        return LoadTreeContentsFromPackFile(packFileData, commitSha);
+        return await LoadSubdirectoryContentsFromGitUrlAsync(gitUrl, commitSha, [], httpClient).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -117,14 +94,21 @@ public class LoadFromUrl
         Func<string, ReadOnlyMemory<byte>?>? getBlobFromCache = null,
         Action<string, ReadOnlyMemory<byte>>? reportLoadedBlob = null)
     {
+        var url = gitUrl.TrimEnd('/');
+
+        if (!url.EndsWith(".git", StringComparison.Ordinal))
+            url += ".git";
+
+        var source =
+            new GitSourceRequest(
+                new Uri(url),
+                new GitRevision.Commit(commitSha),
+                subdirectoryPath.Select(part => (ReadOnlyMemory<byte>)GitSourceRequest.StrictUtf8.GetBytes(part))
+                .ToArray(),
+                GitSourceKind.Tree);
+
         return
-            await LoadSubdirectoryContentsViaBloblessCloneAsync(
-                gitUrl: gitUrl,
-                commitSha: commitSha,
-                subdirectoryPath: subdirectoryPath,
-                httpClient,
-                getBlobFromCache: getBlobFromCache,
-                reportLoadedBlob: reportLoadedBlob);
+            await LoadTreeProjectionAsync(source, httpClient, getBlobFromCache, reportLoadedBlob).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -156,269 +140,96 @@ public class LoadFromUrl
             .GetAwaiter().GetResult();
     }
 
-    /// <summary>
-    /// Loads the contents of a Git tree from pack file data.
-    /// </summary>
-    /// <param name="packFileData">Pack file data containing the commit and tree objects</param>
-    /// <param name="commitSha">Commit SHA to load</param>
-    /// <returns>A dictionary mapping file paths to their contents</returns>
-    private static IReadOnlyDictionary<FilePath, ReadOnlyMemory<byte>> LoadTreeContentsFromPackFile(
-        ReadOnlyMemory<byte> packFileData,
-        string commitSha)
-    {
-        var (commit, objectsBySHA1) = ParsePackFileAndGetCommit(packFileData, commitSha);
-
-        // Get all files from the tree recursively
-        return
-            GitObjects.GetAllFilesFromTree(
-                commit.TreeHash,
-                sha => objectsBySHA1.TryGetValue(sha, out var obj) ? obj : null);
-    }
-
-    /// <summary>
-    /// Loads the contents of a subdirectory from pack file data.
-    /// </summary>
-    /// <param name="packFileData">Pack file data containing the commit and tree objects</param>
-    /// <param name="commitSha">Commit SHA to load</param>
-    /// <param name="subdirectoryPath">Path to the subdirectory</param>
-    /// <returns>A dictionary mapping file paths (relative to subdirectory) to their contents</returns>
-    private static IReadOnlyDictionary<FilePath, ReadOnlyMemory<byte>> LoadSubdirectoryContentsFromPackFile(
-        ReadOnlyMemory<byte> packFileData,
-        string commitSha,
-        FilePath subdirectoryPath)
-    {
-        var (commit, objectsBySHA1) = ParsePackFileAndGetCommit(packFileData, commitSha);
-
-        // Get files from the subdirectory
-        return
-            GitObjects.GetFilesFromSubdirectory(
-                commit.TreeHash,
-                subdirectoryPath,
-                sha => objectsBySHA1.TryGetValue(sha, out var obj) ? obj : null);
-    }
-
-    /// <summary>
-    /// Common helper to parse pack file and extract commit object.
-    /// </summary>
-    private static (GitObjects.CommitObject commit, IReadOnlyDictionary<string, PackFile.PackObject> objectsBySHA1)
-        ParsePackFileAndGetCommit(ReadOnlyMemory<byte> packFileData, string commitSha)
-    {
-        // Parse all objects directly from the pack file (more efficient than generating index first)
-        var objects = PackFile.ParseAllObjectsDirectly(packFileData);
-        var objectsBySHA1 = PackFile.GetObjectsBySHA1(objects);
-
-        // Get the commit object
-        if (!objectsBySHA1.TryGetValue(commitSha, out var commitObject))
-        {
-            throw new InvalidOperationException($"Commit {commitSha} not found in pack file");
-        }
-
-        if (commitObject.Type is not PackFile.ObjectType.Commit)
-        {
-            throw new InvalidOperationException($"Object {commitSha} is not a commit");
-        }
-
-        // Parse the commit to get the tree SHA
-        var commit = GitObjects.ParseCommit(commitObject.Data);
-
-        return (commit, objectsBySHA1);
-    }
-
-    /// <summary>
-    /// Loads subdirectory contents using blobless clone optimization.
-    /// First fetches only trees and commit, then requests specific blobs for the subdirectory.
-    /// </summary>
-    private static async Task<IReadOnlyDictionary<FilePath, ReadOnlyMemory<byte>>> LoadSubdirectoryContentsViaBloblessCloneAsync(
-        string gitUrl,
-        string commitSha,
-        FilePath subdirectoryPath,
+    private static async Task<IReadOnlyDictionary<FilePath, ReadOnlyMemory<byte>>> LoadTreeProjectionAsync(
+        GitSourceRequest source,
         HttpClient? httpClient,
         Func<string, ReadOnlyMemory<byte>?>? getBlobFromCache,
         Action<string, ReadOnlyMemory<byte>>? reportLoadedBlob)
     {
-        // Step 1: Fetch blobless clone (commit and trees only) using the shared method
-        var repository = await FetchBloblessCloneAsync(gitUrl, commitSha, depth: 1, httpClient);
+        var cache = getBlobFromCache is not null ? new CallbackBlobCache(getBlobFromCache) : null;
 
-        // Get the commit and parse it
-
-        var commitObject =
-            repository.GetObject(commitSha)
-            ??
-            throw new InvalidOperationException($"Commit {commitSha} not found in repository");
-
-        if (commitObject.Type is not PackFile.ObjectType.Commit)
-        {
-            throw new InvalidOperationException($"Object {commitSha} is not a commit");
-        }
-
-        var commit = GitObjects.ParseCommit(commitObject.Data);
-
-        // Step 2: Navigate trees to find blob SHAs in the subdirectory
-        var blobShas = new List<string>();
-
-        CollectBlobShasFromSubdirectory(
-            commit.TreeHash,
-            subdirectoryPath,
-            repository.GetObject,
-            blobShas);
-
-        // Step 3: Check cache for blobs we already have
-        var cachedBlobs = new Dictionary<string, ReadOnlyMemory<byte>>();
-        var missingBlobShas = new List<string>();
-
-        if (getBlobFromCache is not null)
-        {
-            foreach (var blobSha in blobShas)
+        var selection =
+            new GitSnapshotSelection
             {
-                if (getBlobFromCache(blobSha) is { } cached)
+                IncludeEntry =
+                item =>
                 {
-                    cachedBlobs[blobSha] = cached;
+                    if (item.Entry.IsTree)
+                        return true;
+
+                    if (!item.Entry.Mode.StartsWith("100", StringComparison.Ordinal))
+                        return false;
+
+                    cache?.Selected.Add(item.Entry.ObjectId);
+                    return true;
                 }
-                else
+            };
+
+        var client = new GitRemoteClient(httpClient, new GitRemoteOptions { Cache = cache });
+        var snapshot = await client.LoadSourceAsync(source, selection).ConfigureAwait(false);
+        var root = await snapshot.ReadSelectedAsync().ConfigureAwait(false);
+
+        var files =
+            new Dictionary<FilePath, ReadOnlyMemory<byte>>(Common.EnumerableExtensions.EqualityComparer<FilePath>());
+
+        var reported = new HashSet<string>(StringComparer.Ordinal);
+
+        await foreach (var item in snapshot.EnumerateTreeAsync(root.ObjectId, selection).ConfigureAwait(false))
+        {
+            if (!item.Entry.IsTree)
+            {
+                var blob =
+                    await snapshot.ReadBlobAsync(item.Entry.ObjectId, CancellationToken.None).ConfigureAwait(false);
+
+                var path = item.Path.Select(part => Encoding.UTF8.GetString(part.AsSpan())).ToArray();
+                files.Add(path, blob.Data);
+
+                if (reportLoadedBlob is not null && snapshot.Objects.ContainsObject(blob.ObjectId) &&
+                    reported.Add(blob.ObjectId))
                 {
-                    missingBlobShas.Add(blobSha);
+                    reportLoadedBlob(blob.ObjectId, blob.Data);
                 }
             }
         }
-        else
-        {
-            missingBlobShas.AddRange(blobShas);
-        }
 
-        // Step 4: Fetch missing blobs
-        if (missingBlobShas.Count > 0)
-        {
-            var blobsPackFileData =
-                await GitSmartHttp.FetchSpecificObjectsAsync(gitUrl, missingBlobShas, httpClient);
-
-            // Parse the blobs pack file directly without generating index
-            var blobObjects = PackFile.ParseAllObjectsDirectly(blobsPackFileData);
-
-            foreach (var blobObject in blobObjects)
-            {
-                if (blobObject.Type is PackFile.ObjectType.Blob)
-                {
-                    cachedBlobs[blobObject.SHA1base16] = blobObject.Data;
-                }
-
-                // Support caller caching blobs for future reads.
-                reportLoadedBlob?.Invoke(blobObject.SHA1base16, blobObject.Data);
-            }
-        }
-
-        // Step 5: Merge repository with the fetched blobs
-        var blobPackObjects =
-            cachedBlobs.ToDictionary(
-                kvp => kvp.Key,
-                kvp => new PackFile.PackObject(
-                    PackFile.ObjectType.Blob,
-                    kvp.Value.Length,
-                    kvp.Value,
-                    kvp.Key));
-
-        var mergedRepository = repository.WithObjects(blobPackObjects.ToImmutableDictionary());
-
-        // Step 6: Get files from the subdirectory (now we have all the blobs)
-        return
-            GitObjects.GetFilesFromSubdirectory(
-                commit.TreeHash,
-                subdirectoryPath,
-                sha => mergedRepository.GetObject(sha));
+        return files;
     }
 
-    /// <summary>
-    /// Collects blob SHAs from a subdirectory by navigating the tree structure.
-    /// </summary>
-    private static void CollectBlobShasFromSubdirectory(
-        string treeSHA1,
-        FilePath subdirectoryPath,
-        Func<string, PackFile.PackObject?> getObjectBySHA1,
-        List<string> blobShas)
+    private sealed class CallbackBlobCache(Func<string, ReadOnlyMemory<byte>?> lookup) : IGitSnapshotCache
     {
-        // Navigate to the subdirectory
-        var currentTreeSHA1 = treeSHA1;
+        private readonly Dictionary<string, GitObject?> _lookups = new(StringComparer.Ordinal);
 
-        foreach (var pathComponent in subdirectoryPath)
+        public HashSet<string> Selected { get; } = new(StringComparer.Ordinal);
+
+        public ValueTask<GitObjectReadResult<GitObject>> LookupAvailableObjectAsync(
+            string objectId, CancellationToken cancellationToken = default)
         {
-            var treeObject =
-                getObjectBySHA1(currentTreeSHA1)
-                ??
-                throw new InvalidOperationException($"Tree {currentTreeSHA1} not found");
+            cancellationToken.ThrowIfCancellationRequested();
 
-            if (treeObject.Type is not PackFile.ObjectType.Tree)
+            if (Selected.Contains(objectId) && !_lookups.ContainsKey(objectId))
             {
-                throw new InvalidOperationException($"Object {currentTreeSHA1} is not a tree");
+                _lookups.Add(
+                    objectId,
+                    lookup(objectId) is { } bytes
+                    ?
+                    new GitObject(PackFile.ObjectType.Blob, bytes.Length, bytes, objectId)
+                    :
+                    null);
             }
 
-            var tree =
-                GitObjects.ParseTree(treeObject.Data);
+            var value = _lookups.GetValueOrDefault(objectId);
 
-            var entry =
-                tree.Entries.FirstOrDefault(e => e.Name == pathComponent)
-                ??
-                throw new InvalidOperationException($"Path component '{pathComponent}' not found in tree");
-
-            if (entry.Mode is not "40000")
-            {
-                throw new InvalidOperationException($"Path component '{pathComponent}' is not a directory");
-            }
-
-            currentTreeSHA1 = entry.HashBase16;
+            return
+                ValueTask.FromResult(
+                    new GitObjectReadResult<GitObject>(
+                        objectId,
+                        value is not null ? GitObjectLookupStatus.Found : GitObjectLookupStatus.Missing,
+                        value,
+                        null));
         }
 
-        // Now collect all blob SHAs from this tree recursively
-        CollectBlobShasFromTree(currentTreeSHA1, getObjectBySHA1, blobShas);
-    }
-
-    /// <summary>
-    /// Recursively collects all blob SHAs from a tree.
-    /// </summary>
-    private static void CollectBlobShasFromTree(
-        string treeSHA1,
-        Func<string, PackFile.PackObject?> getObjectBySHA1,
-        List<string> blobShas)
-    {
-        var treeObject =
-            getObjectBySHA1(treeSHA1)
-            ??
-            throw new InvalidOperationException($"Tree {treeSHA1} not found");
-
-        if (treeObject.Type is not PackFile.ObjectType.Tree)
-        {
-            throw new InvalidOperationException($"Object {treeSHA1} is not a tree");
-        }
-
-        var tree = GitObjects.ParseTree(treeObject.Data);
-
-        foreach (var entry in tree.Entries)
-        {
-            if (entry.Mode is "40000") // Directory
-            {
-                CollectBlobShasFromTree(entry.HashBase16, getObjectBySHA1, blobShas);
-            }
-            else // File (blob)
-            {
-                blobShas.Add(entry.HashBase16);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Determines if a string is likely a commit SHA (40 hex characters) vs a branch name.
-    /// </summary>
-    private static bool IsLikelyCommitSha(string value)
-    {
-        // Git commit SHAs are 40 hex characters
-        if (value.Length is not 40)
-            return false;
-
-        foreach (var c in value)
-        {
-            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
-                return false;
-        }
-
-        return true;
+        public ValueTask StoreAsync(GitObject value, CancellationToken cancellationToken = default) =>
+            ValueTask.CompletedTask;
     }
 
     /// <summary>

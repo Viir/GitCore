@@ -148,7 +148,9 @@ public sealed partial class GitRemoteSnapshot
         return value.Type == PackFile.ObjectType.Blob ? value : throw WrongKind(id, GitSourceKind.Blob);
     }
 
-    internal static bool IsBlobMode(string mode) => mode is "100644" or "100755" or "120000";
+    internal static bool IsBlobMode(string mode) =>
+        mode is "120000" ||
+        (mode.Length == 6 && mode.StartsWith("100", StringComparison.Ordinal) && mode.All(c => c is >= '0' and <= '7'));
 
     internal static async IAsyncEnumerable<GitSnapshotTreeEntry> EnumerateTreeAsync(
         string treeId,
