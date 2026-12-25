@@ -32,6 +32,17 @@ public static partial class GitObjects
         CommitSignature Committer,
         string Message);
 
+    /// <summary>Returns the stored message bytes from a commit payload, without decoding or trimming.</summary>
+    public static ReadOnlyMemory<byte> GetCommitMessageBytes(ReadOnlyMemory<byte> commitData)
+    {
+        var separator = commitData.Span.IndexOf("\n\n"u8);
+
+        if (separator < 0)
+            throw new ArgumentException("Commit payload is missing the message separator.", nameof(commitData));
+
+        return commitData[(separator + 2)..];
+    }
+
     /// <summary>
     /// Represents an entry stored in a Git tree object.
     /// </summary>

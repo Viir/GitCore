@@ -1,14 +1,42 @@
 using AwesomeAssertions;
 using System;
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 using Xunit;
 
 namespace GitCore.UnitTests;
 
 public class ParseCommitTests
 {
+    [Fact]
+    public async Task ReadCommitMessageAsync_preserves_raw_message_and_legacy_normalization()
+    {
+        var headers =
+            Encoding.ASCII.GetBytes(
+                $"tree {new string('a', 40)}\n" +
+                "author Author <author@example.com> 0 +0530\n" +
+                "committer Committer <committer@example.com> 60 -0230\n\n");
+
+        byte[] rawMessage = [.. "Title\n\nBody: "u8, 0xe9, (byte)'\n', (byte)'\n'];
+        byte[] payload = [.. headers, .. rawMessage];
+        var id = GitObjects.ComputeObjectId(PackFile.ObjectType.Commit, payload);
+        var obj = new PackFile.PackObject(PackFile.ObjectType.Commit, payload.Length, payload, id);
+
+        var reader =
+            new GitObjectReader(new Repository(ImmutableDictionary<string, PackFile.PackObject>.Empty.Add(id, obj)));
+
+        var message = await reader.ReadCommitMessageAsync(id);
+        message.Value!.Bytes.ToArray().Should().Equal(rawMessage);
+
+        var commit = (await reader.ReadCommitAsync(id)).Value!;
+        commit.Message.Should().Be(Encoding.UTF8.GetString(rawMessage).TrimEnd('\n'));
+        commit.Author.Timestamp.Offset.Should().Be(TimeSpan.FromMinutes(330));
+        commit.Committer.Timestamp.Offset.Should().Be(TimeSpan.FromMinutes(-150));
+    }
+
     [Fact]
     public void Parse_commit_headers_requires_exact_tokens()
     {

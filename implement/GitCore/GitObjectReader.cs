@@ -70,6 +70,20 @@ public sealed class GitObjectReader
                 cancellationToken);
     }
 
+    /// <summary>Reads the exact stored commit message without decoding it or opening any referenced objects.</summary>
+    public ValueTask<GitObjectReadResult<GitCommitMessage>> ReadCommitMessageAsync(
+        string commitId,
+        CancellationToken cancellationToken = default)
+    {
+        return
+            ReadParsedObjectAsync(
+                GitObjects.NormalizeObjectId(commitId),
+                PackFile.ObjectType.Commit,
+                data => new GitCommitMessage(GitObjects.GetCommitMessageBytes(data)),
+                nameof(ReadCommitMessageAsync),
+                cancellationToken);
+    }
+
     /// <summary>Reads a tree's immediate entries without looking up their targets.</summary>
     public ValueTask<GitObjectReadResult<GitTree>> ReadTreeAsync(
         string treeId,

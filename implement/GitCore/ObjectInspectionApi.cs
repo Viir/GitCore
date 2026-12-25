@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Immutable;
 using System.Text;
 using System.Threading;
@@ -32,6 +33,9 @@ public interface IGitObjectInfoSource
 /// <param name="Type">The resolved type, or <see langword="null"/> if a delta base is unavailable.</param>
 /// <param name="Size">The logical payload size in bytes, excluding the object header.</param>
 public sealed record GitObjectInfo(PackFile.ObjectType? Type, long Size);
+
+/// <summary>Contains the exact stored bytes of a commit message, including trailing newlines.</summary>
+public sealed record GitCommitMessage(ReadOnlyMemory<byte> Bytes);
 
 /// <summary>Reports the available data and any dependency that prevented a complete read.</summary>
 /// <typeparam name="T">The type of information requested.</typeparam>
