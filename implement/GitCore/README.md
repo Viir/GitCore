@@ -343,6 +343,24 @@ doesn't advertise one. An empty repository may advertise no HEAD commit. The loo
 uses one Smart HTTP GET that advertises all refs; the returned SHA can go directly
 to the tree loader without resolving the branch again.
 
+For a GitHub or GitLab browse URL, `GitRemoteClient` separates source identity
+from object loading:
+
+```csharp
+var client = new GitCore.GitRemoteClient(httpClient);
+var request = GitCore.GitSourceRequest.ParseBrowseUrl(url);
+var source = await client.ResolveAsync(request, cancellationToken);
+Console.WriteLine(source.PinnedBrowseUri);
+```
+
+Repository roots use the advertised `HEAD`; tree and blob URLs may name a branch
+or a full commit ID. A full ID does not need ref discovery. If more than one
+branch matches a revision/path split, pass the Smart HTTP repository URI, an
+exact `GitRevision.Reference`, and the path components explicitly instead.
+`GitSourceRequest` accepts raw Git filename bytes in explicit paths. A
+caller-supplied `HttpClient` controls authentication and redirect policy; the
+default client does not follow redirects.
+
 To load files from a specific subdirectory at a known commit:
 
 ```csharp

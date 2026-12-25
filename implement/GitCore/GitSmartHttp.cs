@@ -207,12 +207,18 @@ public static class GitSmartHttp
         refsResponse.EnsureSuccessStatusCode();
 
         var responseData = await refsResponse.Content.ReadAsByteArrayAsync();
-        return ParseAdvertisedRef(responseData, refName);
+        var advertisement = ParseAdvertisement(responseData);
+
+        return
+            (advertisement.SymbolicTargets.GetValueOrDefault(refName), advertisement.Refs.GetValueOrDefault(refName));
     }
 
-    private static (string? TargetRef, string? CommitSha) ParseAdvertisedRef(
-        ReadOnlySpan<byte> remaining,
-        string refName)
+    internal sealed record Advertisement(
+        Dictionary<string, string> Refs,
+        Dictionary<string, string> SymbolicTargets,
+        HashSet<string> Capabilities);
+
+    internal static Advertisement ParseAdvertisement(ReadOnlySpan<byte> remaining)
     {
         var packet = ReadAdvertisementPacket(ref remaining);
 
@@ -226,9 +232,9 @@ public static class GitSmartHttp
             packet = ReadAdvertisementPacket(ref remaining);
         }
 
-        var encodedRefName = Encoding.UTF8.GetBytes(refName);
-        string? targetRef = null;
-        string? commitSha = null;
+        var refs = new Dictionary<string, string>(StringComparer.Ordinal);
+        var targets = new Dictionary<string, string>(StringComparer.Ordinal);
+        var capabilities = new HashSet<string>(StringComparer.Ordinal);
 
         // pkt-line lengths count bytes, and a ref packet need not end with a newline.
         for (; !packet.IsEmpty; packet = ReadAdvertisementPacket(ref remaining))
@@ -249,11 +255,18 @@ public static class GitSmartHttp
             if (nulIndex >= 0)
             {
                 refEntry = packet[..nulIndex];
-                var capabilities = Encoding.UTF8.GetString(packet[(nulIndex + 1)..]);
 
-                if (TryParseSymrefMapping(capabilities, refName, out var target))
+                foreach (var capability in Encoding.UTF8.GetString(packet[(nulIndex + 1)..]).Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 {
-                    targetRef = target;
+                    capabilities.Add(capability);
+
+                    if (capability.StartsWith("symref=", StringComparison.Ordinal))
+                    {
+                        var colon = capability.IndexOf(':', 7);
+
+                        if (colon > 7 && colon + 1 < capability.Length)
+                            targets[capability[7..colon]] = capability[(colon + 1)..];
+                    }
                 }
             }
 
@@ -264,19 +277,32 @@ public static class GitSmartHttp
                 throw new InvalidDataException("Unexpected packet in Git refs advertisement.");
             }
 
-            if (refEntry[(separator + 1)..].SequenceEqual(encodedRefName))
+            string refName;
+
+            try
             {
-                var objectId = refEntry[..separator];
-
-                if (objectId.Length is not (40 or 64) ||
-                    objectId.ContainsAnyExcept("0123456789abcdefABCDEF"u8) ||
-                    !objectId.ContainsAnyExcept((byte)'0'))
-                {
-                    throw new InvalidDataException($"Invalid object ID advertised for Git ref '{refName}'.");
-                }
-
-                commitSha = Encoding.ASCII.GetString(objectId);
+                refName = GitSourceRequest.StrictUtf8.GetString(refEntry[(separator + 1)..]);
             }
+            catch (DecoderFallbackException)
+            {
+                // This ref cannot match the string-based API.
+                continue;
+            }
+
+            var objectId = refEntry[..separator];
+
+            if (refName == "capabilities^{}" && !objectId.ContainsAnyExcept((byte)'0'))
+                continue;
+
+            if (objectId.Length is not (40 or 64) ||
+                objectId.ContainsAnyExcept("0123456789abcdefABCDEF"u8) ||
+                !objectId.ContainsAnyExcept((byte)'0'))
+            {
+                throw new InvalidDataException($"Invalid object ID advertised for Git ref '{refName}'.");
+            }
+
+            if (!refs.TryAdd(refName, Encoding.ASCII.GetString(objectId).ToLowerInvariant()))
+                throw new InvalidDataException($"Duplicate Git ref '{refName}' in advertisement.");
         }
 
         if (!remaining.IsEmpty)
@@ -284,7 +310,7 @@ public static class GitSmartHttp
             throw new InvalidDataException("Unexpected data after the Git refs advertisement.");
         }
 
-        return (targetRef, commitSha);
+        return new Advertisement(refs, targets, capabilities);
     }
 
     private static ReadOnlySpan<byte> ReadAdvertisementPacket(ref ReadOnlySpan<byte> remaining)
@@ -483,50 +509,6 @@ public static class GitSmartHttp
 
         var responseData = await packResponse.Content.ReadAsByteArrayAsync();
         return ExtractPackFileFromResponse(responseData);
-    }
-
-    private static bool TryParseSymrefMapping(
-        string capabilitiesSegment,
-        string symbolicRef,
-        out string targetRef)
-    {
-        targetRef = string.Empty;
-
-        if (string.IsNullOrEmpty(capabilitiesSegment))
-        {
-            return false;
-        }
-
-        var capabilityEntries =
-            capabilitiesSegment.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-
-        foreach (var entry in capabilityEntries)
-        {
-            if (!entry.StartsWith("symref=", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            var mapping = entry["symref=".Length..];
-            var separatorIndex = mapping.IndexOf(':');
-
-            if (separatorIndex <= 0 || separatorIndex == mapping.Length - 1)
-            {
-                continue;
-            }
-
-            var source = mapping[..separatorIndex];
-
-            if (!string.Equals(source, symbolicRef, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            targetRef = mapping[(separatorIndex + 1)..];
-            return true;
-        }
-
-        return false;
     }
 
     private static byte[] BuildUploadPackRequest(string commitSha, int? shallowDepth = null, string? filter = null)

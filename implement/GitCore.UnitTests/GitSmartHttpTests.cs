@@ -1,6 +1,7 @@
 using AwesomeAssertions;
 using System;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -17,6 +18,80 @@ public class GitSmartHttpTests
     private const string HeadCommit = "0123456789abcdef0123456789abcdef01234567";
 
     private const string OtherCommit = "abcdef0123456789abcdef0123456789abcdef01";
+
+    [Theory]
+    [InlineData("https://github.com/example/repo/blob/", "https://github.com/example/repo.git", "https://github.com/example/repo/blob/")]
+    [InlineData("https://gitlab.com/group/sub/repo/-/blob/", "https://gitlab.com/group/sub/repo.git", "https://gitlab.com/group/sub/repo/-/blob/")]
+    [InlineData("https://gitlab.com/group/sub/repo/blob/", "https://gitlab.com/group/sub/repo.git", "https://gitlab.com/group/sub/repo/-/blob/")]
+    public async Task Resolve_pinned_browse_blob_preserves_raw_path_without_HTTP(
+        string prefix,
+        string clone,
+        string expectedPrefix)
+    {
+        var handler = new AdvertisementHandler("");
+        using var http = new HttpClient(handler);
+        var request = GitSourceRequest.ParseBrowseUrl(prefix + HeadCommit + "/src/%25FF-%FF");
+        var source = await new GitRemoteClient(http).ResolveAsync(request);
+
+        source.Request.RepositoryUri.AbsoluteUri.Should().Be(clone);
+        source.Request.Kind.Should().Be(GitSourceKind.Blob);
+        source.CommitId.Should().Be(HeadCommit);
+        source.Path[1].Should().Equal([.. "%FF-"u8, (byte)0xff]);
+        source.PinnedBrowseUri!.AbsoluteUri.Should().Be(expectedPrefix + HeadCommit + "/src/%25FF-%FF");
+        handler.RequestCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Resolve_repository_root_uses_advertised_head_and_not_the_symbolic_target_id()
+    {
+        var handler =
+            new AdvertisementHandler(
+                Packet($"{HeadCommit} HEAD\0symref=HEAD:refs/heads/main\n") +
+                Packet($"{OtherCommit} refs/heads/main\n"));
+
+        using var http = new HttpClient(handler);
+        var source = await new GitRemoteClient(http).ResolveAsync(GitSourceRequest.ParseBrowseUrl(RepositoryUrl));
+
+        source.CommitId.Should().Be(HeadCommit);
+        source.ReferenceName.Should().Be("HEAD");
+        source.SymbolicTarget.Should().Be("refs/heads/main");
+        source.Path.Should().BeEmpty();
+        handler.RequestCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Resolve_requires_an_explicit_split_when_two_branches_match_a_browse_url()
+    {
+        using var http =
+            new HttpClient(
+                new AdvertisementHandler(
+                    Packet($"{OtherCommit} refs/heads/release\n") + Packet($"{HeadCommit} refs/heads/release/v1\n")));
+
+        var client = new GitRemoteClient(http);
+
+        var resolve =
+            () => client.ResolveAsync(GitSourceRequest.ParseBrowseUrl(RepositoryUrl + "/tree/release/v1/src"));
+
+        var failure = await resolve.Should().ThrowAsync<GitRemoteException>();
+        failure.Which.Kind.Should().Be(GitRemoteErrorKind.AmbiguousRevision);
+
+        var source =
+            await client.ResolveAsync(GitSourceRequest.ParseBrowseUrl(RepositoryUrl + "/tree/release%2Fv1/src"));
+
+        source.CommitId.Should().Be(HeadCommit);
+        source.ReferenceName.Should().Be("refs/heads/release/v1");
+        source.Path.Single().Should().Equal("src"u8.ToArray());
+    }
+
+    [Theory]
+    [InlineData("https://user:password@github.com/example/repo")]
+    [InlineData("https://github.com/example/repo?token=secret")]
+    [InlineData("https://github.com/example/repo/tree/main/%2e%2e/src")]
+    public void Parse_browse_url_rejects_credentials_unsupported_queries_and_dot_segments(string url)
+    {
+        var parse = () => GitSourceRequest.ParseBrowseUrl(url);
+        parse.Should().Throw<ArgumentException>();
+    }
 
     [Theory]
     [InlineData(true)]
