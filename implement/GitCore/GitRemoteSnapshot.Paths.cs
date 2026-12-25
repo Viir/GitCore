@@ -84,7 +84,13 @@ public sealed partial class GitRemoteSnapshot
     {
         ArgumentNullException.ThrowIfNull(destination);
         var blob = await ReadBlobAsync(objectId, cancellationToken).ConfigureAwait(false);
-        await destination.WriteAsync(blob.Data, cancellationToken).ConfigureAwait(false);
+
+        for (var remaining = blob.Data; !remaining.IsEmpty;)
+        {
+            var chunk = remaining[..Math.Min(remaining.Length, 64 * 1024)];
+            await destination.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+            remaining = remaining[chunk.Length..];
+        }
     }
 
     internal async ValueTask<(string ObjectId, string Mode)> ResolvePathAsync(

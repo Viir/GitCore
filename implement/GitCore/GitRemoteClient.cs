@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -79,7 +80,17 @@ public enum GitRemotePhase
 }
 
 /// <summary>Reports cumulative response-body bytes read during an operation. Totals need not be known in advance.</summary>
-public sealed record GitRemoteProgress(GitRemotePhase Phase, long TransferredBytes);
+public sealed record GitRemoteProgress(GitRemotePhase Phase, long TransferredBytes)
+{
+    /// <summary>Elapsed time since the operation started.</summary>
+    public TimeSpan Elapsed { get; init; }
+
+    /// <summary>Upload-pack attempts started so far.</summary>
+    public int FetchAttempts { get; init; }
+
+    /// <summary>Pack entries decoded so far, including entries encountered during fallback.</summary>
+    public long DecodedObjects { get; init; }
+}
 
 /// <summary>Configures explicit remote operations.</summary>
 public sealed class GitRemoteOptions
@@ -113,6 +124,9 @@ public sealed class GitRemoteOptions
 
     /// <summary>Use filtering when a server advertises it; can be disabled to prefer an ordinary fetch.</summary>
     public bool PreferFiltering { get; init; } = true;
+
+    /// <summary>Allow fetching advertised tips to obtain a pin the server will not serve directly.</summary>
+    public bool AllowAdvertisedRefFallback { get; init; } = true;
 
     /// <summary>Never make any HTTP request; use an explicit commit ID or a previously resolved source.</summary>
     public bool CacheOnly { get; init; }
@@ -177,9 +191,8 @@ public sealed partial class GitRemoteClient
             return new GitResolvedSource(request, GitObjects.NormalizeObjectId(commit.ObjectId), request.Path);
 
         if (!request.BrowseRevisionAndPath.IsEmpty &&
-            GitObjects.TryNormalizeObjectId(
-                Encoding.ASCII.GetString(GitSourceRequest.DecodeSegment(request.BrowseRevisionAndPath[0])),
-                out var pin))
+            Encoding.ASCII.GetString(GitSourceRequest.DecodeSegment(request.BrowseRevisionAndPath[0])) is { Length: 40 } revision &&
+            GitObjects.TryNormalizeObjectId(revision, out var pin))
         {
             var path = GitSourceRequest.DecodePath(request.BrowseRevisionAndPath[1..]);
 
@@ -295,6 +308,8 @@ public sealed partial class GitRemoteClient
         private readonly GitRemoteOptions _options;
 
         private readonly Uri _repositoryUri;
+
+        private readonly long _started = Stopwatch.GetTimestamp();
 
         private GitSmartHttp.Advertisement? _advertisement;
 
@@ -436,7 +451,12 @@ public sealed partial class GitRemoteClient
         }
 
         public void Report(GitRemotePhase phase) =>
-            _options.Progress?.Invoke(new GitRemoteProgress(phase, _transferredBytes));
+            _options.Progress?.Invoke(new GitRemoteProgress(phase, _transferredBytes)
+            {
+                Elapsed = Stopwatch.GetElapsedTime(_started),
+                FetchAttempts = _attempts,
+                DecodedObjects = _objects
+            });
 
         private void CheckTransferLimit(long count)
         {

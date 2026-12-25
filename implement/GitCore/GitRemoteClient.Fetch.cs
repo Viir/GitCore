@@ -164,7 +164,7 @@ public sealed partial class GitRemoteClient
             var shallow = !history && advertisement.Capabilities.Contains("shallow");
 
             var namedTip = source.SymbolicTarget ?? source.ReferenceName;
-            var candidateTips = CandidateTips(advertisement, namedTip);
+            var candidateTips = _options.AllowAdvertisedRefFallback ? CandidateTips(advertisement, namedTip) : [];
 
             foreach (var want in candidateTips.Prepend(pin).Distinct(StringComparer.Ordinal))
             {
@@ -181,14 +181,12 @@ public sealed partial class GitRemoteClient
                         var result =
                             await FetchPackAsync(
                                 snapshot,
-                                [
-                                want
-                                ],
+                                [want],
                                 useFilter,
                                 shallow && wantIsPin,
                                 advertisement,
-                                cancellationToken)
-                            .ConfigureAwait(false);
+                                cancellationToken,
+                                rejection).ConfigureAwait(false);
 
                         snapshot = result.Snapshot;
                         var missing = requiredObjects?.FirstOrDefault(id => !snapshot.Objects.ContainsObject(id));
@@ -321,9 +319,23 @@ public sealed partial class GitRemoteClient
             bool filter,
             bool shallow,
             GitSmartHttp.Advertisement advertisement,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            GitRemoteException? previousRejection = null)
         {
-            CheckLimit(_options.MaximumFetchAttempts, ++_attempts, "fetch attempts");
+            if (_attempts >= _options.MaximumFetchAttempts)
+            {
+                throw new GitResourceLimitException(
+                    "Git operation exceeded its limit for fetch attempts.",
+                    new GitErrorContext(
+                        nameof(GitRemoteClient),
+                        RepositoryPath: _repositoryUri.AbsoluteUri,
+                        ObjectId: snapshot.Source.CommitId,
+                        ConfiguredLimit: _options.MaximumFetchAttempts,
+                        ObservedValue: (long)_attempts + 1),
+                    previousRejection);
+            }
+
+            _attempts++;
 
             using var request =
                 new HttpRequestMessage(HttpMethod.Post, Endpoint("git-upload-pack"))
@@ -472,12 +484,18 @@ public sealed partial class GitRemoteClient
 
         private void ChargeDecodedBytes(long size)
         {
-            CheckLimit(_options.MaximumObjectBytes, size, "object size");
+            CheckLimit(Math.Min(Array.MaxLength, _options.MaximumObjectBytes), size, "object size");
 
-            CheckLimit(
-                _options.MaximumDecodedBytes,
-                size > long.MaxValue - _decodedBytes ? long.MaxValue : _decodedBytes + size,
-                "decoded bytes");
+            if (size > _options.MaximumDecodedBytes - _decodedBytes)
+            {
+                throw new GitResourceLimitException(
+                    "Git operation exceeded its limit for decoded bytes.",
+                    new GitErrorContext(
+                        nameof(GitRemoteClient),
+                        RepositoryPath: _repositoryUri.AbsoluteUri,
+                        ConfiguredLimit: _options.MaximumDecodedBytes,
+                        ObservedValue: size > long.MaxValue - _decodedBytes ? long.MaxValue : _decodedBytes + size));
+            }
 
             _decodedBytes += size;
         }

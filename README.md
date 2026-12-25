@@ -379,8 +379,9 @@ materializes objects in bounded memory; it does not check out files.
 Use `OpenSnapshotAsync` and `FetchPathAsync` for incremental reads of several
 paths at the same pin. Fetches use advertised capabilities and can fall back
 to ordinary fetches. An advertised branch may be used to obtain an older pin,
-but its tip never replaces the pin. `GitRemoteOptions` controls transfer,
-decoding, object and traversal limits and reports structured progress.
+but its tip never replaces the pin. Set `AllowAdvertisedRefFallback = false`
+to avoid fetching other tips. `GitRemoteOptions` controls transfer, decoding,
+object and traversal limits and reports structured progress.
 Failures distinguish ref or path absence, wrong object kind, remote rejection,
 and unavailable object data.
 

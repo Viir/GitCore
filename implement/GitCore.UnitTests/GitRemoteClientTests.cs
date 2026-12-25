@@ -223,10 +223,46 @@ public class GitRemoteClientTests
                 });
 
         using var http = new HttpClient(fixture);
-        var snapshot = await new GitRemoteClient(http).OpenSnapshotAsync(Request(pin));
+        var progress = new List<GitRemoteProgress>();
+
+        var snapshot =
+            await new GitRemoteClient(http, new GitRemoteOptions { Progress = progress.Add }).OpenSnapshotAsync(Request(pin));
+
         snapshot.Source.CommitId.Should().Be(pin.Id);
         (await snapshot.Reader.ReadCommitAsync(pin.Id)).Value!.Message.Should().Be("old pin");
         fixture.Posts.Should().HaveCount(2);
+        progress.Select(eventInfo => eventInfo.Phase).Should().Contain(GitRemotePhase.FallingBack);
+        progress[^1].Phase.Should().Be(GitRemotePhase.Completed);
+        progress[^1].FetchAttempts.Should().Be(2);
+        progress[^1].DecodedObjects.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task Advertised_ref_fallback_can_be_disabled_without_losing_the_rejection()
+    {
+        var tree = new FixtureObject(PackFile.ObjectType.Tree, []);
+        var pin = Commit(tree, "old pin");
+        var tip = Commit(tree, "tip", pin);
+
+        var server =
+            new SmartServer(
+                tip,
+                "side-band-64k",
+                wants =>
+                wants.Contains(pin.Id, StringComparison.Ordinal)
+                ?
+                Packet("\u0003not our ref")
+                :
+                PackResponse(true, [tip, pin, tree]));
+
+        using var http = new HttpClient(server);
+        var client = new GitRemoteClient(http, new GitRemoteOptions { AllowAdvertisedRefFallback = false });
+
+        var load = () => client.OpenSnapshotAsync(Request(pin));
+        var failure = (await load.Should().ThrowAsync<GitRemoteException>()).Which;
+        failure.Kind.Should().Be(GitRemoteErrorKind.ObjectUnavailable);
+        failure.ServerMessage.Should().Be("not our ref");
+        server.Posts.Should().ContainSingle();
     }
 
     [Fact]

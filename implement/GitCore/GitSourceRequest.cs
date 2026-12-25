@@ -26,7 +26,7 @@ public abstract record GitRevision
     /// <summary>Use the advertised HEAD, possibly without a symbolic target.</summary>
     public sealed record Head : GitRevision;
 
-    /// <summary>Resolve an exact, fully qualified ref, such as refs/heads/release/v1.</summary>
+    /// <summary>Resolve an exact, fully qualified branch ref, such as refs/heads/release/v1.</summary>
     public sealed record Reference(string Name) : GitRevision;
 
     /// <summary>Use a full commit object ID without resolving a ref.</summary>
@@ -50,10 +50,17 @@ public sealed class GitSourceRequest
 
         if (revision is GitRevision.Reference reference &&
             (reference.Name is not { } name ||
-            !name.StartsWith("refs/", StringComparison.Ordinal) ||
-            name.Any(c => char.IsControl(c) || c is ' ' or '\\')))
+            !name.StartsWith("refs/heads/", StringComparison.Ordinal) ||
+            name.EndsWith('.') ||
+            name.Contains("..", StringComparison.Ordinal) ||
+            name.Contains("@{", StringComparison.Ordinal) ||
+            name.Any(c => char.IsControl(c) || c is ' ' or '\\' or '~' or '^' or ':' or '?' or '*' or '[') ||
+            name.Split('/').Any(
+                part => part.Length == 0 || part.StartsWith('.') || part.EndsWith(".lock", StringComparison.Ordinal))))
         {
-            throw new ArgumentException("Supply an exact, fully qualified Git reference.", nameof(revision));
+            throw new ArgumentException(
+                "Supply a valid, fully qualified Git branch ref (refs/heads/...).",
+                nameof(revision));
         }
 
         Revision = revision;
