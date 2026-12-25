@@ -328,6 +328,23 @@ indexes require no filesystem access. No API here starts a Git process.
 
 ### Load files from a remote Git repository
 
+For a repository URL without a branch or commit, resolve its advertised HEAD first:
+
+```csharp
+var gitUrl = "https://github.com/Janiczek/elm-syntax-type-inference";
+var head = await GitCore.GitSmartHttp.FetchRemoteHeadAsync(gitUrl);
+var commitSha = head.CommitSha ?? throw new InvalidOperationException("No remote HEAD commit.");
+var files = await GitCore.LoadFromUrl.LoadTreeContentsFromGitUrlAsync(gitUrl, commitSha);
+```
+
+`head.BranchName` is the short default branch name, and `head.TargetRef` is the full
+symbolic target (`refs/heads/main`, for example). No branch is inferred if the server
+doesn't advertise one. An empty repository may advertise no HEAD commit. The lookup
+uses one Smart HTTP GET that advertises all refs; the returned SHA can go directly
+to the tree loader without resolving the branch again.
+
+To load files from a specific subdirectory at a known commit:
+
 ```csharp
 var subdirectoryContents =
     await GitCore.LoadFromUrl.LoadSubdirectoryContentsFromGitUrlAsync(

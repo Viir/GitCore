@@ -15,6 +15,8 @@ public static class GitSmartHttp
 {
     private static readonly HttpClient s_httpClient = new();
 
+    private const string BranchRefPrefix = "refs/heads/";
+
     // Git protocol capabilities we request when fetching pack files
     private const string GitProtocolCapabilities = "multi_ack_detailed side-band-64k ofs-delta";
 
@@ -27,6 +29,26 @@ public static class GitSmartHttp
         string Repo,
         string CommitShaOrBranch,
         IReadOnlyList<string>? SubdirectoryPath);
+
+    /// <summary>
+    /// The remote HEAD as advertised by Git Smart HTTP.
+    /// </summary>
+    /// <param name="TargetRef">The full symbolic target of HEAD, or null if it was not advertised.</param>
+    /// <param name="CommitSha">The advertised HEAD commit, or null if HEAD has no advertised commit.</param>
+    public sealed record RemoteHead(string? TargetRef, string? CommitSha)
+    {
+        /// <summary>
+        /// The default branch name without the refs/heads/ prefix, or null if no branch was advertised.
+        /// </summary>
+        public string? BranchName =>
+            TargetRef is { } target &&
+            target.Length > BranchRefPrefix.Length &&
+            target.StartsWith(BranchRefPrefix, StringComparison.Ordinal)
+            ?
+            target[BranchRefPrefix.Length..]
+            :
+            null;
+    }
 
     /// <summary>
     /// Parses a GitHub or GitLab tree URL to extract repository information and commit SHA or branch.
@@ -108,6 +130,20 @@ public static class GitSmartHttp
     }
 
     /// <summary>
+    /// Fetches the default branch and commit advertised for HEAD in one Git Smart HTTP refs request.
+    /// </summary>
+    /// <param name="gitUrl">Repository URL, with or without the .git suffix.</param>
+    /// <param name="httpClient">Optional HttpClient to use for requests. If null, uses a default static client.</param>
+    /// <returns>The advertised HEAD information. No branch name is inferred if the symbolic target is missing.</returns>
+    public static async Task<RemoteHead> FetchRemoteHeadAsync(
+        string gitUrl,
+        HttpClient? httpClient = null)
+    {
+        var (targetRef, commitSha) = await FetchAdvertisedRefAsync(gitUrl, "HEAD", httpClient);
+        return new RemoteHead(targetRef, commitSha);
+    }
+
+    /// <summary>
     /// Resolves the target of a symbolic reference from a remote repository using the Git Smart HTTP protocol.
     /// </summary>
     /// <param name="baseUrl">Base URL like https://github.com</param>
@@ -140,7 +176,24 @@ public static class GitSmartHttp
         string symbolicRef,
         HttpClient? httpClient = null)
     {
+        var (targetRef, commitSha) = await FetchAdvertisedRefAsync(gitUrl, symbolicRef, httpClient);
+
+        return
+            targetRef
+            ?? (commitSha is not null
+            ?
+            symbolicRef
+            :
+            throw new InvalidOperationException($"Symbolic ref '{symbolicRef}' not found at {gitUrl}"));
+    }
+
+    private static async Task<(string? TargetRef, string? CommitSha)> FetchAdvertisedRefAsync(
+        string gitUrl,
+        string refName,
+        HttpClient? httpClient)
+    {
         httpClient ??= s_httpClient;
+        gitUrl = gitUrl.TrimEnd('/');
 
         if (!gitUrl.EndsWith(".git", StringComparison.Ordinal))
         {
@@ -154,48 +207,119 @@ public static class GitSmartHttp
         refsResponse.EnsureSuccessStatusCode();
 
         var responseData = await refsResponse.Content.ReadAsByteArrayAsync();
-        var responseText = Encoding.UTF8.GetString(responseData);
-        var lines = responseText.Split('\n');
+        return ParseAdvertisedRef(responseData, refName);
+    }
 
-        foreach (var rawLine in lines)
+    private static (string? TargetRef, string? CommitSha) ParseAdvertisedRef(
+        ReadOnlySpan<byte> remaining,
+        string refName)
+    {
+        var packet = ReadAdvertisementPacket(ref remaining);
+
+        if (packet.SequenceEqual("# service=git-upload-pack"u8))
         {
-            if (rawLine.Length <= 4)
+            if (!ReadAdvertisementPacket(ref remaining).IsEmpty)
+            {
+                throw new InvalidDataException("Expected a flush after the Git upload-pack service announcement.");
+            }
+
+            packet = ReadAdvertisementPacket(ref remaining);
+        }
+
+        var encodedRefName = Encoding.UTF8.GetBytes(refName);
+        string? targetRef = null;
+        string? commitSha = null;
+
+        // pkt-line lengths count bytes, and a ref packet need not end with a newline.
+        for (; !packet.IsEmpty; packet = ReadAdvertisementPacket(ref remaining))
+        {
+            if (packet.StartsWith("ERR "u8))
+            {
+                throw new InvalidDataException($"Git upload-pack: {Encoding.UTF8.GetString(packet[4..])}");
+            }
+
+            if (packet.SequenceEqual("version 1"u8))
             {
                 continue;
             }
 
-            var line = rawLine.TrimEnd('\r');
-
-            if (line is "0000")
-            {
-                continue;
-            }
-
-            var payload = line[4..];
-
-            var nulIndex = payload.IndexOf('\0');
+            var nulIndex = packet.IndexOf((byte)0);
+            var refEntry = packet;
 
             if (nulIndex >= 0)
             {
-                var capabilitiesSegment = payload[(nulIndex + 1)..];
+                refEntry = packet[..nulIndex];
+                var capabilities = Encoding.UTF8.GetString(packet[(nulIndex + 1)..]);
 
-                if (TryParseSymrefMapping(capabilitiesSegment, symbolicRef, out var targetRef))
+                if (TryParseSymrefMapping(capabilities, refName, out var target))
                 {
-                    return targetRef;
+                    targetRef = target;
                 }
             }
 
-            var refEntry = nulIndex >= 0 ? payload[..nulIndex] : payload;
-            var parts = refEntry.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+            var separator = refEntry.IndexOf((byte)' ');
 
-            if (parts.Length is 2 && string.Equals(parts[1], symbolicRef, StringComparison.Ordinal))
+            if (separator < 0 || refEntry.StartsWith("version "u8))
             {
-                // Symbolic ref resolved to direct reference entry (detached scenario).
-                return parts[1];
+                throw new InvalidDataException("Unexpected packet in Git refs advertisement.");
+            }
+
+            if (refEntry[(separator + 1)..].SequenceEqual(encodedRefName))
+            {
+                var objectId = refEntry[..separator];
+
+                if (objectId.Length is not (40 or 64) ||
+                    objectId.ContainsAnyExcept("0123456789abcdefABCDEF"u8) ||
+                    !objectId.ContainsAnyExcept((byte)'0'))
+                {
+                    throw new InvalidDataException($"Invalid object ID advertised for Git ref '{refName}'.");
+                }
+
+                commitSha = Encoding.ASCII.GetString(objectId);
             }
         }
 
-        throw new InvalidOperationException($"Symbolic ref '{symbolicRef}' not found at {gitUrl}");
+        if (!remaining.IsEmpty)
+        {
+            throw new InvalidDataException("Unexpected data after the Git refs advertisement.");
+        }
+
+        return (targetRef, commitSha);
+    }
+
+    private static ReadOnlySpan<byte> ReadAdvertisementPacket(ref ReadOnlySpan<byte> remaining)
+    {
+        if (remaining.Length < 4 ||
+            !int.TryParse(
+                remaining[..4],
+                NumberStyles.AllowHexSpecifier,
+                CultureInfo.InvariantCulture,
+                out var length) ||
+            (length is not 0 && (length <= 4 || length > remaining.Length)))
+        {
+            throw new InvalidDataException("Invalid pkt-line in Git refs advertisement.");
+        }
+
+        if (length is 0)
+        {
+            remaining = remaining[4..];
+            return [];
+        }
+
+        var payload = remaining[4..length];
+        remaining = remaining[length..];
+
+        if (payload[^1] == (byte)'\n')
+        {
+            payload = payload[..^1];
+        }
+
+        return
+            payload.IsEmpty
+            ?
+            throw new InvalidDataException("Unexpected empty pkt-line in Git refs advertisement.")
+            :
+            payload;
     }
 
     /// <summary>
@@ -287,7 +411,7 @@ public static class GitSmartHttp
         var responseText = Encoding.UTF8.GetString(responseData);
 
         // Parse pkt-line format to find the ref
-        var refName = $"refs/heads/{branch}";
+        var refName = BranchRefPrefix + branch;
         var lines = responseText.Split('\n');
 
         foreach (var line in lines)
@@ -414,7 +538,7 @@ public static class GitSmartHttp
             var mapping = entry["symref=".Length..];
             var separatorIndex = mapping.IndexOf(':');
 
-            if (separatorIndex <= 0)
+            if (separatorIndex <= 0 || separatorIndex == mapping.Length - 1)
             {
                 continue;
             }
