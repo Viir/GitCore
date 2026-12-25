@@ -22,16 +22,21 @@ public sealed partial class GitRemoteClient
         ArgumentNullException.ThrowIfNull(request);
         var operation = CreateOperation(request.RepositoryUri);
         var source = await ResolveAsync(request, operation, cancellationToken).ConfigureAwait(false);
-        return await OpenSnapshotAsync(source, operation, cancellationToken).ConfigureAwait(false);
+        var snapshot = await OpenSnapshotAsync(source, operation, cancellationToken).ConfigureAwait(false);
+        operation.Report(GitRemotePhase.Completed);
+        return snapshot;
     }
 
     /// <summary>Acquires the pinned commit without re-resolving its original ref.</summary>
-    public Task<GitRemoteSnapshot> OpenSnapshotAsync(
+    public async Task<GitRemoteSnapshot> OpenSnapshotAsync(
         GitResolvedSource source,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(source);
-        return OpenSnapshotAsync(source, CreateOperation(source.Request.RepositoryUri), cancellationToken);
+        var operation = CreateOperation(source.Request.RepositoryUri);
+        var snapshot = await OpenSnapshotAsync(source, operation, cancellationToken).ConfigureAwait(false);
+        operation.Report(GitRemotePhase.Completed);
+        return snapshot;
     }
 
     private async Task<GitRemoteSnapshot> OpenSnapshotAsync(
@@ -57,7 +62,6 @@ public sealed partial class GitRemoteClient
                 throw operation.Unavailable(source.CommitId);
         }
 
-        operation.Report(GitRemotePhase.Completed);
         return snapshot;
     }
 

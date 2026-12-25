@@ -361,6 +361,39 @@ exact `GitRevision.Reference`, and the path components explicitly instead.
 caller-supplied `HttpClient` controls authentication and redirect policy; the
 default client does not follow redirects.
 
+To resolve and acquire the selection in one operation:
+
+```csharp
+var snapshot = await client.LoadSourceAsync(request, cancellationToken: cancellationToken);
+var selected = await snapshot.ReadSelectedAsync(cancellationToken);
+```
+
+`ReadSelectedAsync` returns a tree, blob, or gitlink with its ID and mode.
+Tree entries retain raw names and identify empty subtrees. Symlink blobs
+contain the stored target bytes; gitlinks are never traversed or fetched.
+`EnumerateTreeAsync` yields entries before reading blobs, with optional subtree
+and file pruning via `GitSnapshotSelection`. `CopyBlobToAsync` writes an available
+blob to a stream without duplicating its buffer. The remote pack decoder
+materializes objects in bounded memory; it does not check out files.
+
+Use `OpenSnapshotAsync` and `FetchPathAsync` for incremental reads of several
+paths at the same pin. Fetches use advertised capabilities and can fall back
+to ordinary fetches. An advertised branch may be used to obtain an older pin,
+but its tip never replaces the pin. `GitRemoteOptions` controls transfer,
+decoding, object and traversal limits and reports structured progress.
+Failures distinguish ref or path absence, wrong object kind, remote rejection,
+and unavailable object data.
+
+Provide an `IGitSnapshotCache` to reuse verified commits, trees and blobs.
+The application owns its storage format and authorization scope. With
+`CacheOnly = true`, pass a full commit ID or a previously resolved source;
+unresolved branches and `HEAD` require online discovery. Inspection does not
+fetch. To extend history explicitly, use `FetchHistoryAsync`; `ShallowCommitIds`
+and missing parent objects are separate from a root commit's empty parent list.
+`GitObjectReader.ReadCommitMessageAsync` returns the stored message bytes,
+including trailing newlines, without changing `ReadCommitAsync`'s normalized
+message.
+
 To load files from a specific subdirectory at a known commit:
 
 ```csharp

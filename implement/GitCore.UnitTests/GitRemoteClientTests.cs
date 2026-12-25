@@ -20,6 +20,108 @@ public class GitRemoteClientTests
 {
     private static readonly Uri s_repositoryUri = new("https://example.com/repo.git");
 
+    [Fact]
+    public async Task FetchSelection_preserves_tree_shape_and_modes_and_does_not_fetch_pruned_entries_or_gitlinks()
+    {
+        var executable = new FixtureObject(PackFile.ObjectType.Blob, "execute"u8.ToArray());
+        var symlink = new FixtureObject(PackFile.ObjectType.Blob, "nested/run"u8.ToArray());
+        var skipped = new FixtureObject(PackFile.ObjectType.Blob, "unrelated"u8.ToArray());
+        var empty = new FixtureObject(PackFile.ObjectType.Tree, []);
+        var nested = new FixtureObject(PackFile.ObjectType.Tree, Entry("100755", "run", executable));
+        var prune = new FixtureObject(PackFile.ObjectType.Tree, Entry("100644", "large", skipped));
+        var submodule = Commit(empty, "from a different repository");
+
+        var root =
+            new FixtureObject(
+                PackFile.ObjectType.Tree,
+                [
+                    .. Entry("40000", "empty", empty), .. Entry("120000", "link", symlink),
+                    .. Entry("40000", "nested", nested), .. Entry("40000", "prune", prune), .. Entry("160000", "submodule", submodule)
+                ]);
+
+        var pin = Commit(root, "pinned");
+
+        var server =
+            new SmartServer(
+                pin,
+                "filter shallow side-band-64k",
+                wants =>
+                {
+                    if (wants.Contains("filter blob:none", StringComparison.Ordinal))
+                        return PackResponse(true, [pin, root, nested, empty]);
+
+                    wants.Should().Contain(executable.Id).And.Contain(symlink.Id)
+                        .And.NotContain(prune.Id).And.NotContain(skipped.Id).And.NotContain(submodule.Id);
+
+                    return PackResponse(true, [executable, symlink]);
+                });
+
+        using var http = new HttpClient(server);
+        var client = new GitRemoteClient(http);
+        var snapshot = await client.OpenSnapshotAsync(Request(pin));
+        var selection = new GitSnapshotSelection { IncludeEntry = item => item.Entry.Name is not "prune" };
+        snapshot = await client.FetchSelectionAsync(snapshot, selection);
+        var tree = (await snapshot.ReadSelectedAsync()).Should().BeOfType<GitSnapshotObject.Tree>().Subject;
+        tree.Value.Entries.Select(entry => entry.Name).Should().Equal("empty", "link", "nested", "prune", "submodule");
+        var included = new List<string>();
+
+        await foreach (var item in snapshot.EnumerateTreeAsync(tree.ObjectId, selection))
+            included.Add(item.Entry.Name);
+
+        included.Should().Equal("empty", "link", "nested", "run", "submodule");
+
+        var emptyTree =
+            (await snapshot.ReadPathAsync(["empty"u8.ToArray()])).Should().BeOfType<GitSnapshotObject.Tree>().Subject;
+
+        emptyTree.Value.Entries.Should().BeEmpty();
+
+        var link =
+            (await snapshot.ReadPathAsync(["link"u8.ToArray()], GitSourceKind.Blob)).Should()
+            .BeOfType<GitSnapshotObject.Blob>().Subject;
+
+        link.Mode.Should().Be("120000");
+        link.Bytes.ToArray().Should().Equal(symlink.Data);
+
+        var run =
+            (await snapshot.ReadPathAsync(["nested"u8.ToArray(), "run"u8.ToArray()])).Should()
+            .BeOfType<GitSnapshotObject.Blob>().Subject;
+
+        run.Mode.Should().Be("100755");
+        using var destination = new MemoryStream();
+        await snapshot.CopyBlobToAsync(run.ObjectId, destination);
+        destination.ToArray().Should().Equal(executable.Data);
+        (await snapshot.ReadPathAsync(["submodule"u8.ToArray()])).Should().BeOfType<GitSnapshotObject.GitLink>();
+        server.Posts.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task Selection_distinguishes_wrong_kind_and_missing_path_from_an_unavailable_required_blob()
+    {
+        var blob = new FixtureObject(PackFile.ObjectType.Blob, "not in cache"u8.ToArray());
+        var tree = new FixtureObject(PackFile.ObjectType.Tree, Entry("100644", "file", blob));
+        var pin = Commit(tree, "tip");
+        var cache = new ObjectCache();
+        await cache.StoreAsync(new GitObject(pin.Type, pin.Data.Length, pin.Data, pin.Id));
+        await cache.StoreAsync(new GitObject(tree.Type, tree.Data.Length, tree.Data, tree.Id));
+        using var http = new HttpClient(new NoNetwork());
+        var client = new GitRemoteClient(http, new GitRemoteOptions { CacheOnly = true, Cache = cache });
+        var snapshot = await client.OpenSnapshotAsync(Request(pin));
+        var wrongKind = () => client.FetchPathAsync(snapshot, ["file"u8.ToArray()], GitSourceKind.Tree);
+
+        (await wrongKind.Should().ThrowAsync<GitRemoteException>()).Which.Kind.Should().Be(
+            GitRemoteErrorKind.UnexpectedKind);
+
+        var missingPath = () => client.FetchPathAsync(snapshot, ["absent"u8.ToArray()]);
+
+        (await missingPath.Should().ThrowAsync<GitRemoteException>()).Which.Kind.Should().Be(
+            GitRemoteErrorKind.PathNotFound);
+
+        var missingObject = () => client.FetchSelectionAsync(snapshot);
+        var error = (await missingObject.Should().ThrowAsync<GitRemoteException>()).Which;
+        error.Kind.Should().Be(GitRemoteErrorKind.ObjectUnavailable);
+        error.Context.ObjectId.Should().Be(blob.Id);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -79,12 +181,47 @@ public class GitRemoteClientTests
     }
 
     [Fact]
+    public async Task Resolved_snapshot_keeps_its_pin_after_a_ref_moves()
+    {
+        var empty = new FixtureObject(PackFile.ObjectType.Tree, []);
+        var pin = Commit(empty, "before");
+        var tip = Commit(empty, "after", pin);
+
+        var server =
+            new SmartServer(
+                pin,
+                "side-band-64k",
+                wants =>
+                {
+                    if (wants.Contains($"want {pin.Id}", StringComparison.Ordinal))
+                        return Packet("\u0003not our ref");
+
+                    wants.Should().Contain($"want {tip.Id}");
+                    return PackResponse(true, [tip, pin, empty]);
+                });
+
+        using var http = new HttpClient(server);
+        var client = new GitRemoteClient(http);
+
+        var original =
+            await client.ResolveAsync(
+                new GitSourceRequest(s_repositoryUri, new GitRevision.Reference("refs/heads/main")));
+
+        server.AdvertisedHead = tip;
+
+        var snapshot = await client.OpenSnapshotAsync(original);
+        snapshot.Source.CommitId.Should().Be(pin.Id);
+        (await snapshot.Reader.ReadCommitAsync(snapshot.Source.CommitId)).Value!.Message.Should().Be("before");
+    }
+
+    [Fact]
     public async Task Snapshot_uses_filter_then_explicitly_expands_history_and_can_reopen_offline()
     {
         var blob = new FixtureObject(PackFile.ObjectType.Blob, "data"u8.ToArray());
         var tree = new FixtureObject(PackFile.ObjectType.Tree, Entry("100644", "file", blob));
         var parent = Commit(tree, "parent");
-        var tip = Commit(tree, "tip", parent);
+        var otherParent = Commit(tree, "other parent");
+        var tip = Commit(tree, "tip", parent, otherParent);
 
         var server =
             new SmartServer(
@@ -106,7 +243,7 @@ public class GitRemoteClientTests
                             [tip, tree],
                             Packet($"shallow {tip.Id}\n").Concat("0000"u8.ToArray()).ToArray())
                         :
-                        PackResponse(true, [tip, parent, tree]);
+                        PackResponse(true, [tip, parent, otherParent, tree]);
                 });
 
         var cache = new ObjectCache();
@@ -120,6 +257,7 @@ public class GitRemoteClientTests
 
         var expanded = await client.FetchHistoryAsync(initial);
         expanded.ShallowCommitIds.Should().BeEmpty();
+        (await expanded.Reader.ReadCommitAsync(tip.Id)).Value!.ParentHashes.Should().Equal(parent.Id, otherParent.Id);
         (await expanded.Reader.ReadCommitAsync(parent.Id)).Value!.ParentHashes.Should().BeEmpty();
         var contents = await client.FetchObjectsAsync(expanded, [blob.Id]);
         (await contents.LookupAvailableObjectAsync(blob.Id)).Value!.Data.ToArray().Should().Equal(blob.Data);
@@ -128,6 +266,7 @@ public class GitRemoteClientTests
         var offline = new GitRemoteClient(noNetwork, new GitRemoteOptions { Cache = cache, CacheOnly = true });
         var reopened = await offline.OpenSnapshotAsync(Request(tip));
         (await reopened.Reader.ReadCommitAsync(parent.Id)).Status.Should().Be(GitObjectLookupStatus.Found);
+        (await reopened.Reader.ReadCommitAsync(otherParent.Id)).Status.Should().Be(GitObjectLookupStatus.Found);
         (await reopened.LookupAvailableObjectAsync(blob.Id)).Status.Should().Be(GitObjectLookupStatus.Found);
         (await offline.FetchHistoryAsync(reopened)).Should().BeSameAs(reopened);
 
@@ -235,6 +374,8 @@ public class GitRemoteClientTests
     {
         public List<string> Posts { get; } = [];
 
+        public FixtureObject AdvertisedHead { get; set; } = head;
+
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
@@ -248,8 +389,8 @@ public class GitRemoteClientTests
                         new ByteArrayContent(
                             [
                                 .. Packet("# service=git-upload-pack\n"), .. "0000"u8,
-                                .. Packet($"{head.Id} HEAD\0symref=HEAD:refs/heads/main {capabilities}\n"),
-                                .. Packet($"{head.Id} refs/heads/main\n"), .. "0000"u8
+                                .. Packet($"{AdvertisedHead.Id} HEAD\0symref=HEAD:refs/heads/main {capabilities}\n"),
+                                .. Packet($"{AdvertisedHead.Id} refs/heads/main\n"), .. "0000"u8
                             ])
                     };
             }

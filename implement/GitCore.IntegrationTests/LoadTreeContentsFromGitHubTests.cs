@@ -8,6 +8,20 @@ namespace GitCore.IntegrationTests;
 public class LoadFromGitHubTests
 {
     [Fact]
+    public async Task Read_pinned_blob_from_smart_http_snapshot()
+    {
+        const string pin = "14eb05f5beac67cdf2a229394baa626338a3d92e";
+        var request = GitSourceRequest.ParseBrowseUrl($"https://github.com/Viir/GitCore/blob/{pin}/README.md");
+        var snapshot = await new GitRemoteClient().LoadSourceAsync(request);
+
+        var blob = (await snapshot.ReadSelectedAsync()).Should().BeOfType<GitSnapshotObject.Blob>().Subject;
+        snapshot.Source.CommitId.Should().Be(pin);
+
+        System.Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(blob.Bytes.Span))
+            .Should().Be("3ac5bef607354b0b2b30ad140d34a4f393d12bfd375f9a8b881bb2b361cb21c7");
+    }
+
+    [Fact]
     public async Task Load_tree_at_root_via_commit()
     {
         var treeContents =
