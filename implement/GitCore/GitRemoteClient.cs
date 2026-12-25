@@ -25,7 +25,19 @@ public enum GitRemoteErrorKind
     /// <summary>The HTTP request failed.</summary>
     Transport,
     /// <summary>The response could not be decoded as the declared protocol.</summary>
-    InvalidResponse
+    InvalidResponse,
+    /// <summary>The Git server rejected an upload-pack request.</summary>
+    RemoteRejected,
+    /// <summary>The commit or requested objects could not be obtained within the permitted fetch plan.</summary>
+    ObjectUnavailable,
+    /// <summary>The request needs ref discovery, which is not allowed in cache-only mode.</summary>
+    OfflineRefUnavailable,
+    /// <summary>The application cache could not supply or accept valid data.</summary>
+    CacheFailure,
+    /// <summary>The selected path is absent, independently of object acquisition.</summary>
+    PathNotFound,
+    /// <summary>The path or object is not of the required Git kind.</summary>
+    UnexpectedKind
 }
 
 /// <summary>A remote Git failure with a stable category and, for HTTP failures, a status code.</summary>
@@ -34,20 +46,36 @@ public sealed class GitRemoteException(
     string message,
     GitErrorContext context,
     Exception? innerException = null,
-    HttpStatusCode? statusCode = null) : GitRepositoryException(message, context, innerException)
+    HttpStatusCode? statusCode = null,
+    string? serverMessage = null) : GitRepositoryException(message, context, innerException)
 {
     /// <summary>The category of the failure.</summary>
     public GitRemoteErrorKind Kind { get; } = kind;
 
     /// <summary>The HTTP status when the server returned an unsuccessful status code.</summary>
     public HttpStatusCode? StatusCode { get; } = statusCode;
+
+    /// <summary>Untrusted upload-pack diagnostics, when available. Not included in the exception message or progress events.</summary>
+    public string? ServerMessage { get; } = serverMessage;
 }
 
 /// <summary>A phase of an explicit remote Git operation.</summary>
 public enum GitRemotePhase
 {
     /// <summary>Reading the server's advertised refs and capabilities.</summary>
-    DiscoveringRefs
+    DiscoveringRefs,
+    /// <summary>Receiving a fetch response.</summary>
+    DownloadingPack,
+    /// <summary>Verifying and decoding a fetched pack.</summary>
+    DecodingPack,
+    /// <summary>Switching to an ordinary fetch or a different advertised ref.</summary>
+    FallingBack,
+    /// <summary>An object was found in the application cache.</summary>
+    CacheHit,
+    /// <summary>An object was not found in the application cache.</summary>
+    CacheMiss,
+    /// <summary>The requested operation completed successfully.</summary>
+    Completed
 }
 
 /// <summary>Reports cumulative response-body bytes read during an operation. Totals need not be known in advance.</summary>
@@ -58,6 +86,39 @@ public sealed class GitRemoteOptions
 {
     /// <summary>Maximum total HTTP response-body bytes read per operation, including discovery and retries.</summary>
     public long MaximumTransferredBytes { get; init; } = 128L * 1024 * 1024;
+
+    /// <summary>Maximum total inflated object, delta, and reconstructed data bytes decoded per operation.</summary>
+    public long MaximumDecodedBytes { get; init; } = 256L * 1024 * 1024;
+
+    /// <summary>Maximum materialized bytes for a single object or delta instruction stream.</summary>
+    public long MaximumObjectBytes { get; init; } = 64L * 1024 * 1024;
+
+    /// <summary>Maximum number of packed objects decoded per operation.</summary>
+    public int MaximumObjects { get; init; } = 100_000;
+
+    /// <summary>Maximum delta chain depth.</summary>
+    public int MaximumDeltaDepth { get; init; } = 128;
+
+    /// <summary>Maximum upload-pack attempts, including fallback, per operation.</summary>
+    public int MaximumFetchAttempts { get; init; } = 8;
+
+    /// <summary>Maximum number of object IDs in a targeted fetch.</summary>
+    public int MaximumWantsPerRequest { get; init; } = 256;
+
+    /// <summary>Maximum tree depth for path lookup and traversal.</summary>
+    public int MaximumTreeDepth { get; init; } = 1024;
+
+    /// <summary>Maximum number of visited tree entries during selection.</summary>
+    public long MaximumTreeEntries { get; init; } = 1_000_000;
+
+    /// <summary>Use filtering when a server advertises it; can be disabled to prefer an ordinary fetch.</summary>
+    public bool PreferFiltering { get; init; } = true;
+
+    /// <summary>Never make any HTTP request; use an explicit commit ID or a previously resolved source.</summary>
+    public bool CacheOnly { get; init; }
+
+    /// <summary>Optional caller-owned cache for commits, trees and blobs.</summary>
+    public IGitSnapshotCache? Cache { get; init; }
 
     /// <summary>Optional synchronous progress callback. Events contain no repository URL or credentials.</summary>
     public Action<GitRemoteProgress>? Progress { get; init; }
@@ -81,21 +142,29 @@ public sealed partial class GitRemoteClient
         _httpClient = httpClient ?? s_httpClient;
         _options = options ?? new GitRemoteOptions();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaximumTransferredBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaximumDecodedBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaximumObjectBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaximumObjects);
+        ArgumentOutOfRangeException.ThrowIfNegative(_options.MaximumDeltaDepth);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaximumFetchAttempts);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaximumWantsPerRequest);
+        ArgumentOutOfRangeException.ThrowIfNegative(_options.MaximumTreeDepth);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaximumTreeEntries);
     }
 
     /// <summary>Resolves the request once. An explicit commit ID does not require network access.</summary>
-    public Task<GitResolvedSource> ResolveAsync(
+    public async Task<GitResolvedSource> ResolveAsync(
         GitSourceRequest request,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-
-        return
-            ResolveAsync(
-                request,
-                new RemoteOperation(_httpClient, _options, request.RepositoryUri),
-                cancellationToken);
+        var operation = CreateOperation(request.RepositoryUri);
+        var result = await ResolveAsync(request, operation, cancellationToken).ConfigureAwait(false);
+        operation.Report(GitRemotePhase.Completed);
+        return result;
     }
+
+    private RemoteOperation CreateOperation(Uri repositoryUri) => new(_httpClient, _options, repositoryUri);
 
     private static async Task<GitResolvedSource> ResolveAsync(
         GitSourceRequest request,
@@ -219,16 +288,36 @@ public sealed partial class GitRemoteClient
         }
     }
 
-    private sealed class RemoteOperation(HttpClient client, GitRemoteOptions options, Uri repositoryUri)
+    private sealed partial class RemoteOperation
     {
+        private readonly HttpClient _client;
+
+        private readonly GitRemoteOptions _options;
+
+        private readonly Uri _repositoryUri;
+
         private GitSmartHttp.Advertisement? _advertisement;
 
         private long _transferredBytes;
+
+        public RemoteOperation(HttpClient client, GitRemoteOptions options, Uri repositoryUri)
+        {
+            _client = client;
+            _options = options;
+            _repositoryUri = repositoryUri;
+        }
 
         public async Task<GitSmartHttp.Advertisement> GetAdvertisementAsync(CancellationToken cancellationToken)
         {
             if (_advertisement is not null)
                 return _advertisement;
+
+            if (_options.CacheOnly)
+            {
+                throw Error(
+                    GitRemoteErrorKind.OfflineRefUnavailable,
+                    "A cache-only lookup needs a full commit ID or a previously resolved source.");
+            }
 
             using var request = new HttpRequestMessage(HttpMethod.Get, Endpoint("info/refs?service=git-upload-pack"));
 
@@ -263,19 +352,25 @@ public sealed partial class GitRemoteClient
             }
         }
 
-        public Uri Endpoint(string suffix) => new($"{repositoryUri.AbsoluteUri.TrimEnd('/')}/{suffix}");
+        public Uri Endpoint(string suffix) => new($"{_repositoryUri.AbsoluteUri.TrimEnd('/')}/{suffix}");
 
         public GitRemoteException Error(
             GitRemoteErrorKind kind,
             string message,
             Exception? inner = null,
-            HttpStatusCode? statusCode = null) =>
+            HttpStatusCode? statusCode = null,
+            string? serverMessage = null,
+            string? objectId = null) =>
             new(
                 kind,
                 message,
-                new GitErrorContext(nameof(GitRemoteClient), RepositoryPath: repositoryUri.AbsoluteUri),
+                new GitErrorContext(
+                    nameof(GitRemoteClient),
+                    RepositoryPath: _repositoryUri.AbsoluteUri,
+                    ObjectId: objectId),
                 inner,
-                statusCode);
+                statusCode,
+                serverMessage);
 
         public async Task<ReadOnlyMemory<byte>> ReadResponseAsync(
             HttpRequestMessage request,
@@ -287,7 +382,7 @@ public sealed partial class GitRemoteClient
             try
             {
                 using var response =
-                    await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                     .ConfigureAwait(false);
 
                 if (!response.IsSuccessStatusCode)
@@ -309,7 +404,7 @@ public sealed partial class GitRemoteClient
 
                 while (true)
                 {
-                    var remaining = options.MaximumTransferredBytes - _transferredBytes;
+                    var remaining = _options.MaximumTransferredBytes - _transferredBytes;
                     var readSize = remaining < buffer.Length ? (int)remaining + 1 : buffer.Length;
 
                     var count =
@@ -337,14 +432,14 @@ public sealed partial class GitRemoteClient
         }
 
         public void Report(GitRemotePhase phase) =>
-            options.Progress?.Invoke(new GitRemoteProgress(phase, _transferredBytes));
+            _options.Progress?.Invoke(new GitRemoteProgress(phase, _transferredBytes));
 
         private void CheckTransferLimit(long count)
         {
-            if (count > options.MaximumTransferredBytes - _transferredBytes)
+            if (count > _options.MaximumTransferredBytes - _transferredBytes)
             {
                 throw TransferLimit(
-                    options.MaximumTransferredBytes,
+                    _options.MaximumTransferredBytes,
                     count > long.MaxValue - _transferredBytes ? long.MaxValue : count + _transferredBytes);
             }
         }
@@ -354,7 +449,7 @@ public sealed partial class GitRemoteClient
                 "Git HTTP transfer exceeds the configured byte limit.",
                 new GitErrorContext(
                     nameof(GitRemoteClient),
-                    RepositoryPath: repositoryUri.AbsoluteUri,
+                    RepositoryPath: _repositoryUri.AbsoluteUri,
                     ConfiguredLimit: limit,
                     ObservedValue: observed));
     }

@@ -554,7 +554,7 @@ public static class GitSmartHttp
         return ms.ToArray();
     }
 
-    private static void WritePktLine(Stream stream, string? line)
+    internal static void WritePktLine(Stream stream, string? line)
     {
         if (line is null)
         {
