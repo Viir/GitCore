@@ -1,8 +1,10 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Threading;
 
 namespace GitCore;
 
@@ -112,140 +114,201 @@ public static class PackFile
     /// <param name="packFileData">The bytes of the pack file including its trailing 20-byte checksum.</param>
     /// <returns>A read-only list of parsed pack objects.</returns>
     public static IReadOnlyList<PackObject> ParseAllObjectsDirectly(ReadOnlyMemory<byte> packFileData)
+        => ParseAllObjectsDirectly(packFileData, null, null, int.MaxValue, CancellationToken.None);
+
+    internal static IReadOnlyList<PackObject> ParseAllObjectsDirectly(
+        ReadOnlyMemory<byte> packFileData,
+        Action<long>? chargeDecodedBytes,
+        Action<long>? checkObjectCount,
+        int maximumDeltaDepth,
+        CancellationToken cancellationToken)
     {
         var header = ParsePackFileHeader(packFileData);
-        var objectCount = (int)header.ObjectCount;
-        var dataWithoutChecksum = packFileData[..^20];
 
-        /*
-         * Since Inflater.SetInput only takes arrays, we convert the span to an array once.
-         * An earlier version did convert to an array per object, but that is expensive for large pack files.
-         * */
-        var sourceArray = dataWithoutChecksum.Span.ToArray();
+        if (header.Version is not (2 or 3) || packFileData.Length < 32)
+            throw new InvalidDataException("Unsupported or incomplete Git pack header.");
 
-        // We'll parse objects sequentially and build up the list
-        // Track objects by both offset and SHA1 for efficient delta resolution
-        var objectsByOffset = new Dictionary<long, (ObjectType Type, byte[] Data, string SHA1)>();
-        var objectsBySHA1 = new Dictionary<string, (ObjectType Type, byte[] Data)>();
-        var objects = new List<PackObject>();
+        checkObjectCount?.Invoke(header.ObjectCount);
 
-        var offset = 12; // Start after pack header
+        var source = packFileData[..^20].ToArray();
 
-        // Parse objects sequentially
-        for (var i = 0; i < objectCount; i++)
+        if (header.ObjectCount > source.Length - 12)
+            throw new InvalidDataException("Git pack object count exceeds the available data.");
+
+        var objects = new PackObject[header.ObjectCount];
+        var byOffset = new Dictionary<int, ResolvedPackEntry>();
+        var byId = new Dictionary<string, ResolvedPackEntry>(StringComparer.Ordinal);
+        var awaitingOffset = new Dictionary<int, List<PendingPackEntry>>();
+        var awaitingId = new Dictionary<string, List<PendingPackEntry>>(StringComparer.Ordinal);
+        var ready = new Queue<(PendingPackEntry Delta, ResolvedPackEntry Base)>();
+        var offset = 12;
+
+        for (var i = 0; i < objects.Length; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var startOffset = offset;
-
-            // Read object header (type and size)
-            var currentByte = sourceArray[offset++];
+            var currentByte = ReadByte();
             var objectType = (ObjectType)((currentByte >> 4) & 0x7);
             long size = currentByte & 0xF;
-            var shift = 4;
 
-            while ((currentByte & 0x80) is not 0)
+            for (var shift = 4; (currentByte & 0x80) != 0; shift += 7)
             {
-                currentByte = sourceArray[offset++];
+                currentByte = ReadByte();
+
+                if (shift > 56)
+                    throw new InvalidDataException("Git pack object size is out of range.");
+
                 size |= (long)(currentByte & 0x7F) << shift;
-                shift += 7;
             }
 
-            // Handle different object types
+            int? baseOffset = null;
+            string? baseId = null;
+
             if (objectType is ObjectType.OfsDelta)
             {
-                // Read negative offset
-                var negativeOffset = 0L;
-                currentByte = sourceArray[offset++];
-                negativeOffset = currentByte & 0x7F;
+                currentByte = ReadByte();
+                long distance = currentByte & 0x7F;
 
-                while ((currentByte & 0x80) is not 0)
+                while ((currentByte & 0x80) != 0)
                 {
-                    currentByte = sourceArray[offset++];
-                    negativeOffset = ((negativeOffset + 1) << 7) | ((long)currentByte & 0x7F);
+                    if (distance > startOffset)
+                        throw new InvalidDataException("Git pack delta base is out of range.");
+
+                    currentByte = ReadByte();
+                    distance = ((distance + 1) << 7) | (uint)(currentByte & 0x7F);
                 }
 
-                var baseOffset = startOffset - negativeOffset;
+                if (distance == 0 || distance > startOffset - 12)
+                    throw new InvalidDataException("Git pack delta base is out of range.");
 
-                // Get base object
-                if (!objectsByOffset.TryGetValue(baseOffset, out var baseObj))
-                {
-                    throw new InvalidOperationException(
-                        $"Base object at offset {baseOffset} not found for OfsDelta at {startOffset}");
-                }
-
-                // Decompress delta data
-                var compressedLength = FindCompressedLength(sourceArray, offset, (int)size);
-                var compressedData = sourceArray.AsSpan().Slice(offset, compressedLength);
-                var deltaData = DecompressZlib(compressedData, (int)size);
-
-                // Apply delta to reconstruct object
-                var reconstructedData = ApplyDelta(baseObj.Data, deltaData);
-                var sha1 = GitObjects.ComputeObjectId(baseObj.Type, reconstructedData);
-
-                // Store for potential future delta references
-                objectsByOffset[startOffset] = (baseObj.Type, reconstructedData, sha1);
-                objectsBySHA1[sha1] = (baseObj.Type, reconstructedData);
-
-                // Create pack object
-                var packObject = new PackObject(baseObj.Type, reconstructedData.Length, reconstructedData, sha1);
-                objects.Add(packObject);
-
-                offset += compressedLength;
+                baseOffset = startOffset - (int)distance;
             }
             else if (objectType is ObjectType.RefDelta)
             {
-                // Read base SHA1
-                var baseSHA1Bytes = sourceArray.AsSpan().Slice(offset, 20);
-                var baseSHA1 = Convert.ToHexStringLower(baseSHA1Bytes);
-                offset += 20;
+                if (source.Length - offset < 20)
+                    throw new InvalidDataException("Truncated Git pack delta base ID.");
 
-                // Find base object by SHA1 using O(1) lookup
-                if (!objectsBySHA1.TryGetValue(baseSHA1, out var baseObj))
+                baseId = Convert.ToHexStringLower(source.AsSpan(offset, 20));
+                offset += 20;
+            }
+            else if (objectType is not (ObjectType.Commit or ObjectType.Tree or ObjectType.Blob or ObjectType.Tag))
+            {
+                throw new InvalidDataException("Unknown Git pack object type.");
+            }
+
+            chargeDecodedBytes?.Invoke(size);
+
+            if (size > Array.MaxLength)
+                throw new InvalidDataException("Git pack object cannot fit in memory.");
+
+            var data = InflateEntry(source, ref offset, (int)size, cancellationToken);
+            var entry = new PendingPackEntry(i, startOffset, data);
+
+            if (baseOffset is { } position)
+                AddDelta(entry, position, byOffset, awaitingOffset);
+
+            else if (baseId is { } id)
+                AddDelta(entry, id, byId, awaitingId);
+
+            else
+                Publish(entry, objectType, data, depth: 0);
+
+            while (ready.TryDequeue(out var pair))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var depth = pair.Base.Depth + 1;
+
+                if (depth > maximumDeltaDepth)
                 {
-                    throw new InvalidOperationException(
-                        $"Base object {baseSHA1} not found for RefDelta at {startOffset}");
+                    throw new GitResourceLimitException(
+                        "Git pack delta chain is too deep.",
+                        new GitErrorContext(
+                            nameof(ParseAllObjectsDirectly),
+                            ConfiguredLimit: maximumDeltaDepth,
+                            ObservedValue: depth));
                 }
 
-                // Decompress delta data
-                var compressedLength = FindCompressedLength(sourceArray, offset, (int)size);
-                var compressedData = sourceArray.AsSpan().Slice(offset, compressedLength);
-                var deltaData = DecompressZlib(compressedData, (int)size);
+                var expanded =
+                    ApplyDelta(pair.Base.Object.Data.Span, pair.Delta.Data, chargeDecodedBytes, cancellationToken);
 
-                // Apply delta to reconstruct object
-                var reconstructedData = ApplyDelta(baseObj.Data, deltaData);
-                var sha1 = GitObjects.ComputeObjectId(baseObj.Type, reconstructedData);
-
-                // Store for potential future delta references
-                objectsByOffset[startOffset] = (baseObj.Type, reconstructedData, sha1);
-                objectsBySHA1[sha1] = (baseObj.Type, reconstructedData);
-
-                // Create pack object
-                var packObject = new PackObject(baseObj.Type, reconstructedData.Length, reconstructedData, sha1);
-                objects.Add(packObject);
-
-                offset += compressedLength;
-            }
-            else
-            {
-                // Regular object (commit, tree, blob, tag)
-                var compressedLength = FindCompressedLength(sourceArray, offset, (int)size);
-                var compressedData = sourceArray.AsSpan().Slice(offset, compressedLength);
-                var decompressedData = DecompressZlib(compressedData, (int)size);
-
-                var sha1 = GitObjects.ComputeObjectId(objectType, decompressedData);
-
-                // Store for potential future delta references
-                objectsByOffset[startOffset] = (objectType, decompressedData, sha1);
-                objectsBySHA1[sha1] = (objectType, decompressedData);
-
-                // Create pack object
-                var packObject = new PackObject(objectType, decompressedData.Length, decompressedData, sha1);
-                objects.Add(packObject);
-
-                offset += compressedLength;
+                Publish(pair.Delta, pair.Base.Object.Type, expanded, depth);
             }
         }
 
+        if (offset != source.Length || awaitingOffset.Count != 0 || awaitingId.Count != 0)
+            throw new InvalidDataException("Git pack has trailing data or unresolved delta bases.");
+
         return objects;
+
+        byte ReadByte() =>
+            offset < source.Length ? source[offset++] : throw new InvalidDataException("Truncated Git pack entry.");
+
+        void Publish(PendingPackEntry entry, ObjectType type, byte[] data, int depth)
+        {
+            var id = GitObjects.ComputeObjectId(type, data);
+            var obj = new PackObject(type, data.Length, data, id);
+            objects[entry.Index] = obj;
+            var resolved = new ResolvedPackEntry(obj, depth);
+            byOffset.Add(entry.Offset, resolved);
+            byId.TryAdd(id, resolved);
+
+            if (awaitingOffset.Remove(entry.Offset, out var offsetDeltas))
+            {
+                foreach (var delta in offsetDeltas)
+                    ready.Enqueue((delta, resolved));
+            }
+
+            if (awaitingId.Remove(id, out var idDeltas))
+            {
+                foreach (var delta in idDeltas)
+                    ready.Enqueue((delta, resolved));
+            }
+        }
+
+        void AddDelta<TKey>(
+            PendingPackEntry entry,
+            TKey key,
+            Dictionary<TKey, ResolvedPackEntry> known,
+            Dictionary<TKey, List<PendingPackEntry>> awaiting) where TKey : notnull
+        {
+            if (known.TryGetValue(key, out var resolved))
+                ready.Enqueue((entry, resolved));
+
+            else if (awaiting.TryGetValue(key, out var deltas))
+                deltas.Add(entry);
+
+            else
+                awaiting.Add(key, [entry]);
+        }
+    }
+
+    private sealed record ResolvedPackEntry(PackObject Object, int Depth);
+
+    private sealed record PendingPackEntry(int Index, int Offset, byte[] Data);
+
+    private static byte[] InflateEntry(byte[] source, ref int offset, int size, CancellationToken cancellationToken)
+    {
+        var inflater = new ICSharpCode.SharpZipLib.Zip.Compression.Inflater();
+        inflater.SetInput(source, offset, source.Length - offset);
+        var data = new byte[size];
+        var written = 0;
+
+        while (written < size)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var count = inflater.Inflate(data, written, Math.Min(size - written, 64 * 1024));
+
+            if (count == 0)
+                throw new InvalidDataException("Git pack object is shorter than its declared size.");
+
+            written += count;
+        }
+
+        if (!inflater.IsFinished && (inflater.Inflate(new byte[1]) != 0 || !inflater.IsFinished))
+            throw new InvalidDataException("Git pack object has truncated or excess compressed data.");
+
+        offset += checked((int)inflater.TotalIn);
+        return data;
     }
 
     /// <summary>Reads and reconstructs all objects described by a pack index.</summary>
@@ -598,6 +661,13 @@ public static class PackFile
     /// <param name="deltaData">The delta instructions</param>
     /// <returns>The reconstructed object data</returns>
     public static byte[] ApplyDelta(ReadOnlySpan<byte> baseData, ReadOnlySpan<byte> deltaData)
+        => ApplyDelta(baseData, deltaData, null, CancellationToken.None);
+
+    private static byte[] ApplyDelta(
+        ReadOnlySpan<byte> baseData,
+        ReadOnlySpan<byte> deltaData,
+        Action<long>? chargeDecodedBytes,
+        CancellationToken cancellationToken)
     {
         var offset = 0;
 
@@ -611,6 +681,7 @@ public static class PackFile
 
         // Read result object size (variable-length encoding)
         var resultSize = ReadDeltaSize(deltaData, ref offset);
+        chargeDecodedBytes?.Invoke(resultSize);
 
         // Build the result
         var result = new byte[resultSize];
@@ -618,6 +689,7 @@ public static class PackFile
 
         while (offset < deltaData.Length)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var cmd = deltaData[offset++];
 
             if ((cmd & 0x80) is not 0)
@@ -688,7 +760,14 @@ public static class PackFile
 
         do
         {
+            if (offset >= data.Length || shift >= 32)
+                throw new InvalidDataException("Invalid Git delta size.");
+
             b = data[offset++];
+
+            if (shift == 28 && (b & 0x78) != 0)
+                throw new InvalidDataException("Git delta size exceeds the supported range.");
+
             size |= (b & 0x7F) << shift;
             shift += 7;
         }
