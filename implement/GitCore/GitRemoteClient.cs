@@ -346,6 +346,10 @@ public sealed partial class GitRemoteClient
 
                 return _advertisement = advertisement;
             }
+            catch (GitRemoteException exception) when (exception.Kind is GitRemoteErrorKind.RemoteRejected)
+            {
+                throw Error(exception.Kind, exception.Message, exception, serverMessage: exception.ServerMessage);
+            }
             catch (Exception exception) when (exception is InvalidDataException or DecoderFallbackException)
             {
                 throw Error(GitRemoteErrorKind.InvalidResponse, "Invalid Git refs advertisement.", exception);

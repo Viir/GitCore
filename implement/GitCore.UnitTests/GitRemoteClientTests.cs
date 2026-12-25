@@ -21,6 +21,27 @@ public class GitRemoteClientTests
     private static readonly Uri s_repositoryUri = new("https://example.com/repo.git");
 
     [Fact]
+    public async Task Low_level_pack_fetch_preserves_sideband_server_errors()
+    {
+        var empty = new FixtureObject(PackFile.ObjectType.Tree, []);
+        var pin = Commit(empty, "tip");
+
+        using var http =
+            new HttpClient(
+                new SmartServer(
+                    pin,
+                    "side-band-64k",
+                    _ =>
+                    [.. Packet("NAK\n"), .. Packet("\u0003not our "), .. Packet("\u0003ref\n"), .. "0000"u8]));
+
+        var fetch = () => GitSmartHttp.FetchSpecificObjectsAsync(s_repositoryUri.AbsoluteUri, [pin.Id], http);
+
+        var failure = (await fetch.Should().ThrowAsync<GitRemoteException>()).Which;
+        failure.Kind.Should().Be(GitRemoteErrorKind.RemoteRejected);
+        failure.ServerMessage.Should().Be("not our ref");
+    }
+
+    [Fact]
     public async Task Legacy_tree_projection_keeps_blob_callbacks_and_does_not_flatten_links()
     {
         var cached = new FixtureObject(PackFile.ObjectType.Blob, "cached"u8.ToArray());

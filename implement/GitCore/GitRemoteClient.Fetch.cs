@@ -1,12 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -344,7 +342,18 @@ public sealed partial class GitRemoteClient
 
             try
             {
-                var pack = ExtractPack(response, boundaries, cancellationToken);
+                var pack =
+                    GitSmartHttp.ExtractPackFileFromResponse(
+                        response,
+                        (id, isShallow) =>
+                        {
+                            if (isShallow)
+                                boundaries.Add(id);
+
+                            else
+                                boundaries.Remove(id);
+                        },
+                        cancellationToken);
 
                 if (!PackFile.VerifyPackFileChecksum(pack))
                     throw new InvalidDataException("Invalid Git pack checksum.");
@@ -358,6 +367,10 @@ public sealed partial class GitRemoteClient
                         ChargeObjects,
                         _options.MaximumDeltaDepth,
                         cancellationToken);
+            }
+            catch (GitRemoteException exception) when (exception.Kind is GitRemoteErrorKind.RemoteRejected)
+            {
+                throw Error(exception.Kind, exception.Message, exception, serverMessage: exception.ServerMessage);
             }
             catch (Exception exception) when (exception is InvalidDataException or ArgumentException or
                 OverflowException or IndexOutOfRangeException or ICSharpCode.SharpZipLib.SharpZipBaseException ||
@@ -456,88 +469,6 @@ public sealed partial class GitRemoteClient
             GitSmartHttp.WritePktLine(request, "done\n");
             return request.ToArray();
         }
-
-        private ReadOnlyMemory<byte> ExtractPack(
-            ReadOnlyMemory<byte> response,
-            ImmutableHashSet<string>.Builder shallow,
-            CancellationToken cancellationToken)
-        {
-            using var pack = new MemoryStream();
-            using var errors = new MemoryStream();
-            var rejected = false;
-
-            while (!response.IsEmpty)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                if (response.Span.StartsWith("PACK"u8) && pack.Length == 0 && errors.Length == 0)
-                    return response;
-
-                if (response.Length < 4 ||
-                    !int.TryParse(
-                        response.Span[..4],
-                        NumberStyles.AllowHexSpecifier,
-                        CultureInfo.InvariantCulture,
-                        out var length) ||
-                    (length != 0 && (length <= 4 || length > response.Length)))
-                {
-                    throw new InvalidDataException("Invalid upload-pack pkt-line.");
-                }
-
-                if (length == 0)
-                {
-                    response = response[4..];
-                    continue;
-                }
-
-                var packet = response.Span[4..length];
-                response = response[length..];
-
-                if (packet.StartsWith("ERR "u8))
-                    throw Rejected(packet[4..]);
-
-                if (packet[0] == 3)
-                {
-                    rejected = true;
-                    errors.Write(packet[1..Math.Min(packet.Length, 1 + 4096 - (int)errors.Length)]);
-                    continue;
-                }
-
-                if (packet[0] == 1)
-                    pack.Write(packet[1..]);
-
-                else if (packet[0] == 2 || packet.SequenceEqual("NAK\n"u8) || packet.SequenceEqual("NAK"u8) ||
-                    packet.StartsWith("ACK "u8))
-                {
-                    continue;
-                }
-                else if (packet.StartsWith("shallow "u8))
-                    shallow.Add(ParseBoundary(packet[8..]));
-
-                else if (packet.StartsWith("unshallow "u8))
-                    shallow.Remove(ParseBoundary(packet[10..]));
-
-                else
-                    throw new InvalidDataException("Unexpected upload-pack packet.");
-            }
-
-            if (rejected)
-                throw Rejected(errors.GetBuffer().AsSpan(0, (int)errors.Length));
-
-            if (pack.Length == 0)
-                throw new InvalidDataException("No Git pack was returned by upload-pack.");
-
-            return pack.GetBuffer().AsMemory(0, (int)pack.Length);
-        }
-
-        private static string ParseBoundary(ReadOnlySpan<byte> id) =>
-            GitObjects.NormalizeObjectId(Encoding.ASCII.GetString(id));
-
-        private GitRemoteException Rejected(ReadOnlySpan<byte> message) =>
-            Error(
-                GitRemoteErrorKind.RemoteRejected,
-                "The Git server rejected the fetch.",
-                serverMessage: Encoding.UTF8.GetString(message[..Math.Min(message.Length, 4096)]).TrimEnd('\r', '\n'));
 
         private void ChargeDecodedBytes(long size)
         {

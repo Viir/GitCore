@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace GitCore;
@@ -241,7 +242,7 @@ public static class GitSmartHttp
         {
             if (packet.StartsWith("ERR "u8))
             {
-                throw new InvalidDataException($"Git upload-pack: {Encoding.UTF8.GetString(packet[4..])}");
+                throw UploadPackRejected(packet[4..]);
             }
 
             if (packet.SequenceEqual("version 1"u8))
@@ -592,50 +593,93 @@ public static class GitSmartHttp
         return ms.ToArray();
     }
 
-    private static ReadOnlyMemory<byte> ExtractPackFileFromResponse(byte[] responseData)
+    internal static ReadOnlyMemory<byte> ExtractPackFileFromResponse(
+        ReadOnlyMemory<byte> response,
+        Action<string, bool>? recordShallow = null,
+        CancellationToken cancellationToken = default)
     {
-        // The response is in pkt-line format with side-band
-        // Side-band byte: 0x01 = pack data, 0x02 = progress, 0x03 = error
+        const int diagnosticLimit = 4096;
+        using var pack = new MemoryStream();
+        using var errors = new MemoryStream();
+        var rejected = false;
 
-        using var output = new MemoryStream();
-        var offset = 0;
-
-        while (offset < responseData.Length)
+        while (!response.IsEmpty)
         {
-            // Read pkt-line length (4 hex chars)
-            if (offset + 4 > responseData.Length)
-                break;
+            cancellationToken.ThrowIfCancellationRequested();
 
-            var lengthHex = Encoding.UTF8.GetString(responseData, offset, 4);
-            offset += 4;
+            if (response.Span.StartsWith("PACK"u8) && pack.Length == 0 && !rejected)
+                return response;
 
-            if (lengthHex is "0000")
+            if (response.Length < 4 ||
+                !int.TryParse(
+                    response.Span[..4],
+                    NumberStyles.AllowHexSpecifier,
+                    CultureInfo.InvariantCulture,
+                    out var length) ||
+                (length != 0 && (length <= 4 || length > response.Length)))
             {
-                // Flush packet, continue
+                if (rejected)
+                    throw UploadPackRejected(errors.GetBuffer().AsSpan(0, (int)errors.Length));
+
+                throw new InvalidDataException("Invalid upload-pack pkt-line.");
+            }
+
+            if (length == 0)
+            {
+                response = response[4..];
                 continue;
             }
 
-            var length = Convert.ToInt32(lengthHex, 16);
-            var dataLength = length - 4; // Subtract the 4-byte length prefix
+            var packet = response.Span[4..length];
+            response = response[length..];
 
-            if (dataLength <= 0 || offset + dataLength > responseData.Length)
-                break;
+            if (packet.StartsWith("ERR "u8))
+                throw UploadPackRejected(packet[4..]);
 
-            // First byte is the side-band indicator
-            var sideBand = responseData[offset];
-            offset++;
-            dataLength--;
-
-            if (sideBand is 0x01)
+            if (packet[0] == 3)
             {
-                // Pack data
-                output.Write(responseData, offset, dataLength);
+                rejected = true;
+                errors.Write(packet[1..Math.Min(packet.Length, 1 + diagnosticLimit - (int)errors.Length)]);
+                continue;
             }
-            // Ignore progress (0x02) and error (0x03) messages for now
 
-            offset += dataLength;
+            if (packet[0] == 1)
+                pack.Write(packet[1..]);
+
+            else if (packet[0] == 2 || packet.SequenceEqual("NAK\n"u8) || packet.SequenceEqual("NAK"u8) ||
+                packet.StartsWith("ACK "u8))
+            {
+                continue;
+            }
+            else if (packet.StartsWith("shallow "u8))
+                recordShallow?.Invoke(ParseBoundary(packet[8..]), true);
+
+            else if (packet.StartsWith("unshallow "u8))
+                recordShallow?.Invoke(ParseBoundary(packet[10..]), false);
+
+            else if (rejected)
+                throw UploadPackRejected(errors.GetBuffer().AsSpan(0, (int)errors.Length));
+
+            else
+                throw new InvalidDataException("Unexpected upload-pack packet.");
         }
 
-        return output.ToArray();
+        if (rejected)
+            throw UploadPackRejected(errors.GetBuffer().AsSpan(0, (int)errors.Length));
+
+        if (pack.Length == 0)
+            throw new InvalidDataException("No Git pack was returned by upload-pack.");
+
+        return pack.GetBuffer().AsMemory(0, (int)pack.Length);
     }
+
+    private static string ParseBoundary(ReadOnlySpan<byte> id) =>
+        GitObjects.NormalizeObjectId(Encoding.ASCII.GetString(id));
+
+    private static GitRemoteException UploadPackRejected(ReadOnlySpan<byte> message) =>
+        new(
+            GitRemoteErrorKind.RemoteRejected,
+            "The Git server rejected the upload-pack request.",
+            new GitErrorContext("git-upload-pack"),
+            serverMessage: Encoding.UTF8.GetString(message[..Math.Min(message.Length, 4096)]).TrimEnd('\r', '\n'));
 }
