@@ -19,6 +19,28 @@ public class GitSmartHttpTests
     private const string OtherCommit = "abcdef0123456789abcdef0123456789abcdef01";
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FetchBranchCommitShaAsync_requires_the_exact_branch_name(bool advertiseMain)
+    {
+        var refs = Packet($"{OtherCommit} refs/heads/main-more\0side-band-64k\n");
+
+        if (advertiseMain)
+            refs += Packet($"{HeadCommit} refs/heads/main");
+
+        using var client = new HttpClient(new AdvertisementHandler(refs));
+
+        var resolve =
+            () => GitSmartHttp.FetchBranchCommitShaAsync("https://github.com", "example", "repo", "main", client);
+
+        if (advertiseMain)
+            (await resolve()).Should().Be(HeadCommit);
+
+        else
+            await resolve.Should().ThrowAsync<InvalidOperationException>().WithMessage("Branch main not found*");
+    }
+
+    [Theory]
     [InlineData(RepositoryUrl)]
     [InlineData(RepositoryUrl + ".git/")]
     public async Task FetchRemoteHeadAsync_returns_branch_and_exact_head_commit_in_one_request(string url)

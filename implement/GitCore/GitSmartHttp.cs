@@ -398,40 +398,12 @@ public static class GitSmartHttp
         string branch,
         HttpClient? httpClient = null)
     {
-        httpClient ??= s_httpClient;
-
         var gitUrl = $"{baseUrl}/{owner}/{repo}.git";
-        var refsUrl = $"{gitUrl}/info/refs?service=git-upload-pack";
-
-        using var refsRequest = new HttpRequestMessage(HttpMethod.Get, refsUrl);
-        using var refsResponse = await httpClient.SendAsync(refsRequest);
-        refsResponse.EnsureSuccessStatusCode();
-
-        var responseData = await refsResponse.Content.ReadAsByteArrayAsync();
-        var responseText = Encoding.UTF8.GetString(responseData);
-
-        // Parse pkt-line format to find the ref
         var refName = BranchRefPrefix + branch;
-        var lines = responseText.Split('\n');
+        var (_, commitSha) = await FetchAdvertisedRefAsync(gitUrl, refName, httpClient);
 
-        foreach (var line in lines)
-        {
-            if (line.Length > 44 && line.Contains(refName))
-            {
-                // Extract SHA from the line
-                // Format: <4-char-length><40-char-sha><space><ref-name>...
-                // Skip the first 4 chars (length prefix)
-                var sha = line.Substring(4, 40);
-                var rest = line[44..].Trim();
-
-                if (rest.StartsWith(refName, StringComparison.Ordinal))
-                {
-                    return sha;
-                }
-            }
-        }
-
-        throw new InvalidOperationException($"Branch {branch} not found in repository {owner}/{repo}");
+        return
+            commitSha ?? throw new InvalidOperationException($"Branch {branch} not found in repository {owner}/{repo}");
     }
 
     /// <summary>
